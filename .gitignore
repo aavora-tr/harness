@@ -4,3 +4,6 @@ dist/
 .harness/
 .DS_Store
 /tmp-test/
+
+# The delivery tarball is built from the repository; it does not belong in it.
+harness-*.tar.gz
