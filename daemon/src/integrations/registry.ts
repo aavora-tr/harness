@@ -82,7 +82,7 @@ export const CONNECTORS: ConnectorDef[] = [
     mcpUrl: null,
     readonlyByDefault: false,
     purpose: 'Cluster health, slow queries and the performance advisor.',
-    tokenHint: 'A read-only connection string, or an Atlas API client id and secret.',
+    tokenHint: 'A read-only connection string, or an Administration API key as publicKey:privateKey.',
     toolPrefix: 'mcp__atlas__',
   },
 ];

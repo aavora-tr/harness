@@ -11,6 +11,7 @@ import {
   SENTRY_API_DEFAULT, sentryApiBase, type SentryOrganization,
 } from '../pollers/real.js';
 import { demoIncidents, demoSentryIssues, demoMeticulousRuns } from './mock/fixtures.js';
+import { parseConnectionString, atlasGet, type AtlasGroups } from './atlas.js';
 
 const exec = promisify(execFile);
 
@@ -288,16 +289,92 @@ export const githubProvider: ConnectorProvider = {
   async listTools() { return demoTools('github'); },
 };
 
-export function awsProfiles(): string[] {
+/**
+ * Where the AWS CLI looks for its two files. `AWS_CONFIG_FILE` and
+ * `AWS_SHARED_CREDENTIALS_FILE` override the defaults — both documented in the
+ * CLI user guide and implemented in botocore's configprovider.
+ */
+export function awsConfigPaths(env: NodeJS.ProcessEnv = process.env): { config: string; credentials: string } {
+  return {
+    config: env.AWS_CONFIG_FILE || join(homedir(), '.aws', 'config'),
+    credentials: env.AWS_SHARED_CREDENTIALS_FILE || join(homedir(), '.aws', 'credentials'),
+  };
+}
+
+/**
+ * Section names, as botocore splits them: shell-style, so `[profile "my name"]`
+ * is two parts and the name is unquoted. A section whose name is not exactly
+ * two parts is dropped, which is what `_parse_section` does.
+ */
+function sectionParts(name: string): string[] {
+  const parts: string[] = [];
+  let cur = '';
+  let quote: '"' | "'" | null = null;
+  let started = false;
+  for (const ch of name) {
+    if (quote) {
+      if (ch === quote) quote = null; else cur += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; started = true; continue; }
+    if (/\s/.test(ch)) {
+      if (started) { parts.push(cur); cur = ''; started = false; }
+      continue;
+    }
+    cur += ch; started = true;
+  }
+  if (started) parts.push(cur);
+  return parts;
+}
+
+/** Every `[section]` header in an INI file, in order. */
+function iniSections(file: string): string[] {
+  if (!existsSync(file)) return [];
+  const out: string[] = [];
+  try {
+    for (const line of readFileSync(file, 'utf8').split('\n')) {
+      const trimmed = line.trim();
+      // An indented line is a subsection value, not a section header.
+      if (line !== line.trimStart()) continue;
+      if (trimmed.startsWith('#') || trimmed.startsWith(';')) continue;
+      const m = /^\[([^\]]*)\]/.exec(trimmed);
+      if (m) out.push(m[1]!.trim());
+    }
+  } catch { /* ignore */ }
+  return out;
+}
+
+/**
+ * The named profiles the AWS CLI would see, following botocore's own rules
+ * (`configloader.build_profile_map`):
+ *
+ * - in the config file, `[default]` is a profile, `[profile X]` is profile X,
+ *   and `[sso-session X]`, `[services X]` and anything else are not;
+ * - in the credentials file every section is a profile, with no `profile`
+ *   prefix to strip.
+ *
+ * Getting this wrong offered `sso-session my-sso` as a profile to run commands
+ * against, which is not one.
+ */
+export function awsProfiles(env: NodeJS.ProcessEnv = process.env): string[] {
   const out = new Set<string>();
-  for (const file of [join(homedir(), '.aws', 'config'), join(homedir(), '.aws', 'credentials')]) {
-    if (!existsSync(file)) continue;
-    try {
-      for (const line of readFileSync(file, 'utf8').split('\n')) {
-        const m = /^\[(?:profile\s+)?([^\]]+)\]/.exec(line.trim());
-        if (m?.[1]) out.add(m[1]);
-      }
-    } catch { /* ignore */ }
+  const paths = awsConfigPaths(env);
+
+  for (const name of iniSections(paths.config)) {
+    if (name === 'default') { out.add('default'); continue; }
+    const parts = sectionParts(name);
+    if (parts[0] === 'profile') {
+      // Exactly two parts, as _parse_section requires; otherwise dropped.
+      if (parts.length === 2 && parts[1]) out.add(parts[1]);
+      continue;
+    }
+    // sso-session, services, plugins and anything else are not profiles.
+  }
+
+  // The credentials file has no `profile ` prefix: the section name is the
+  // profile name, verbatim.
+  for (const name of iniSections(paths.credentials)) {
+    if (name) out.add(name);
   }
   return [...out];
 }
@@ -306,14 +383,32 @@ export const awsProvider: ConnectorProvider = {
   async test(ctx) {
     const profile = ctx.fields.profile;
     if (!profile) throw new Error('no AWS profile chosen');
-    const { stdout } = await exec('aws', ['sts', 'get-caller-identity', '--profile', profile, '--output', 'json']);
-    const id = JSON.parse(stdout) as { Account?: string; Arn?: string };
+    if (!awsProfiles().includes(profile)) {
+      throw new Error(`no AWS profile named ${profile} in the config or credentials file`);
+    }
+    // `sts get-caller-identity` is the cheapest call that proves a profile
+    // resolves, and the only one every identity may make. Its response carries
+    // UserId, Account and Arn — see botocore's own service model for STS,
+    // sts/2011-06-15/service-2.json, GetCallerIdentityResponse.
+    const { stdout } = await exec('aws', [
+      'sts', 'get-caller-identity',
+      '--profile', profile,
+      '--output', 'json',
+      // Without this the CLI can page its output through less and wait for a
+      // person. Nothing here has one.
+      '--no-cli-pager',
+    ], { env: { ...process.env, AWS_PAGER: '' } });
+    const id = JSON.parse(stdout) as { Account?: string; Arn?: string; UserId?: string };
     const confirmedReadonly = ctx.fields.readonly === 'true';
     return {
       account: id.Arn ?? null, org: id.Account ?? null, role: profile,
       readonly: confirmedReadonly,
       limitations: confirmedReadonly
-        ? []
+        // Said plainly: this is the operator's word, not something checked.
+        // Proving a principal is read-only would mean simulating every action
+        // against its policies, which needs IAM permissions a read-only role
+        // is unlikely to hold.
+        ? ['Read-only is attested by whoever connected this profile, not verified against IAM.']
         : ['Not confirmed read-only, so on-call mode will not use this profile.'],
       detail: `profile ${profile} resolves to ${id.Arn ?? 'an unknown identity'}`,
     };
@@ -323,24 +418,76 @@ export const awsProvider: ConnectorProvider = {
 
 export const atlasProvider: ConnectorProvider = {
   async test(ctx) {
-    const uri = ctx.secret;
-    if (!uri) throw new Error('no Atlas connection string or API key stored');
-    if (!/^mongodb(\+srv)?:\/\//.test(uri)) {
-      throw new Error('that does not look like a MongoDB connection string');
+    const secret = ctx.secret;
+    if (!secret) throw new Error('no Atlas connection string or API key stored');
+
+    // The connector offers two ways in and the hint promises both, so both
+    // work. An Administration API key is `publicKey:privateKey`.
+    if (!/^mongodb(\+srv)?:\/\//.test(secret)) {
+      return await atlasApiKeyIdentity(secret, ctx);
     }
-    const host = /@([^/?]+)/.exec(uri)?.[1] ?? 'unknown host';
+
+    // Parsed by the driver specification's own algorithm; the password is
+    // never returned by the parser, so it cannot reach a log from here.
+    const parsed = parseConnectionString(secret);
     const confirmedReadonly = ctx.fields.readonly === 'true';
+    const limitations: string[] = confirmedReadonly
+      ? ['Read-only is attested by whoever connected this connection string, not verified against the cluster.']
+      : ['Not confirmed read-only, so on-call mode will not use this connection.'];
+    if (!parsed.username) {
+      limitations.push('the connection string carries no user, so credentials must come from elsewhere');
+    }
     return {
-      account: host, org: null, role: ctx.fields.user ?? null,
+      account: parsed.hosts.join(','),
+      org: null,
+      // The user in the string wins over a separately typed one, since it is
+      // the one that will actually authenticate.
+      role: parsed.username ?? ctx.fields.user ?? null,
       readonly: confirmedReadonly,
-      limitations: confirmedReadonly
-        ? []
-        : ['Not confirmed read-only, so on-call mode will not use this connection.'],
-      detail: `connection string parsed for ${host}`,
+      limitations,
+      detail: `${parsed.scheme} connection string for ${parsed.hosts.join(', ')}`
+        + (parsed.authDatabase ? `, auth database ${parsed.authDatabase}` : ''),
     };
   },
   async listTools() { return demoTools('atlas'); },
 };
+
+/**
+ * An Atlas Administration API key, which authenticates with HTTP Digest.
+ * `listGroups` is the cheapest call that says what the key can see.
+ */
+async function atlasApiKeyIdentity(secret: string, ctx: ProviderContext): Promise<Identity> {
+  const i = secret.indexOf(':');
+  if (i <= 0 || i === secret.length - 1) {
+    throw new Error(
+      'that is neither a MongoDB connection string nor an Atlas API key; '
+      + 'an API key is written publicKey:privateKey',
+    );
+  }
+  const publicKey = secret.slice(0, i);
+  const privateKey = secret.slice(i + 1);
+  const body = await atlasGet('/api/atlas/v2/groups', publicKey, privateKey) as AtlasGroups;
+  const groups = body.results ?? [];
+  const confirmedReadonly = ctx.fields.readonly === 'true';
+  const limitations: string[] = confirmedReadonly
+    ? ['Read-only is attested by whoever connected this key, not verified against its Atlas roles.']
+    : ['Not confirmed read-only, so on-call mode will not use this key.'];
+  if (groups.length > 1) {
+    limitations.push(`the key reaches ${groups.length} projects`);
+  }
+  if (!groups.length) {
+    limitations.push('the key can see no projects, so there is nothing to read');
+  }
+  return {
+    account: `Atlas API key ${publicKey}`,
+    org: groups[0]?.orgId ?? null,
+    role: null,
+    readonly: confirmedReadonly,
+    limitations,
+    detail: `key works; ${body.totalCount ?? groups.length} project(s)`
+      + (groups[0]?.name ? `, first is ${groups[0].name}` : ''),
+  };
+}
 
 export function realProvider(id: IntegrationId): ConnectorProvider {
   switch (id) {

@@ -119,11 +119,11 @@ could not:
 4. **OAuth against real MCP servers.** Discovery, dynamic client registration
    and PKCE are implemented to the spec in
    `daemon/src/integrations/oauth.ts`, and never run against a live server.
-5. **Live calls to Better Stack, Meticulous and Sentry.** All three endpoints
-   are now read from the vendors' own material rather than recalled (see
-   below), and pinned by contract tests against stubs. What no test here can
-   prove is that the services behave the way their own OpenAPI documents and
-   client packages say. That needs real tokens.
+5. **Live calls to any of the six connectors.** Every endpoint, file format
+   and command is now read from the vendors' own material rather than recalled
+   (see below), and pinned by tests against stubs and real files. What no test
+   here can prove is that the services behave the way their own documents say.
+   That needs real credentials.
 6. **`gh pr create` against GitHub.** It is tested against a real bare git
    remote and a recording `gh` that captures the exact argv and environment,
    which proves the arguments and that nothing merges, but not GitHub's own
@@ -323,6 +323,100 @@ mutations each fail it: dropping the prompt-disabled environment, never passing
 `--head`.
 
 **Not verified:** GitHub's own behaviour. Nothing here has a token.
+
+## The AWS path
+
+AWS is reached through the `aws` CLI and the two shared files it reads, so the
+things to check are the CLI's behaviour and the file format — not an HTTP API.
+Read from botocore's own loader and service model, and the AWS CLI user guide:
+
+| Thing | Value | Where it came from |
+| --- | --- | --- |
+| Identity call | `aws sts get-caller-identity`, returning `UserId`, `Account`, `Arn` | `botocore/data/sts/2011-06-15/service-2.json`, `GetCallerIdentityResponse` |
+| File locations | `~/.aws/config` and `~/.aws/credentials`, overridden by `AWS_CONFIG_FILE` and `AWS_SHARED_CREDENTIALS_FILE` | `botocore/configprovider.py`; `cli-configure-files.md` |
+| Config sections | `[default]` is a profile; `[profile X]` is X; `[sso-session X]`, `[services X]` and anything else are not | `botocore/configloader.py`, `build_profile_map` |
+| Section names | split shell-style, so `[profile "my name"]` is two parts; a section that is not exactly two parts is dropped | `configloader.py`, `_parse_section` |
+| Credentials sections | every section is a profile, verbatim, with no `profile` prefix to strip | `credentials.py`, which uses `raw_config_parse` |
+| No pager | `--no-cli-pager`, or `AWS_PAGER=""` | `cli-usage-pagination.md` |
+
+The STS call and the three fields it reads were already right. The profile
+list was not. It took every `[section]` in either file and stripped an
+optional `profile ` prefix, so it offered `sso-session my-sso`, `services
+my-services` and `plugins` as profiles to run commands against. None of them
+is one. It also ignored both documented environment variables and left the
+quotes on a quoted name.
+
+Also fixed: the chosen profile is now checked against that list before the CLI
+is invoked, and the CLI is told not to page, so it cannot sit waiting for a
+person who is not there.
+
+**Left as it was, deliberately:** `readonly` is the operator's attestation, not
+a fact. Proving an AWS principal is read-only means simulating every action
+against its policies, which needs IAM permissions a read-only role is unlikely
+to hold. The connector now says so in as many words rather than implying the
+harness checked.
+
+`daemon/src/integrations/aws.test.ts` runs the real parser over real files.
+Four deliberate mutations each fail it: the old prefix-stripping regex,
+ignoring the environment variables, accepting a three-part section name, and
+leaving quotes on a quoted name.
+
+## MongoDB Atlas
+
+The connector's hint offered "a read-only connection string, or an Atlas API
+client id and secret". Only the first worked; an API key was rejected with
+"that does not look like a MongoDB connection string". Both work now.
+
+**Connection strings** follow the driver specification
+(`mongodb/specifications`, `source/connection-string/connection-string-spec.md`),
+whose parsing algorithm is reproduced step for step:
+
+| Step | Rule |
+| --- | --- |
+| 1 | validate and remove the `mongodb://` or `mongodb+srv://` prefix |
+| 2 | split by the **first** unescaped `/` |
+| 3 | split the left side by the **last** unescaped `@` |
+| 4 | an unescaped `@`, or more than one `:`, in the user information is an error |
+| 5 | hosts are comma-separated and percent-decoded; `mongodb+srv` takes one host and no port |
+| 6 | split the right side by the first unescaped `?` |
+
+What was there was `/@([^/?]+)/` against the whole string. It split on the
+first `@` rather than the last, and a connection string with no user
+information at all — ordinary for X.509 or AWS IAM authentication — reported
+its host as "unknown host".
+
+The parser deliberately never returns the password. The specification requires
+drivers to replace the username and password when a connection string is
+printed, and nothing here needs to hold it.
+
+**The Administration API** follows MongoDB's published OpenAPI document
+(`mongodb/openapi`, `openapi/v2.json`):
+
+| Thing | Value | Where it came from |
+| --- | --- | --- |
+| Server | `https://cloud.mongodb.com`, the only one named | `servers` |
+| Projects | `GET /api/atlas/v2/groups`, `listGroups` | `paths` |
+| Auth | `DigestAuth` — HTTP Digest, not Basic and not Bearer | `components.securitySchemes` |
+| Accept | `application/vnd.atlas.2023-01-01+json`; a plain `application/json` is not accepted | the operation's 200 content type |
+| Response | `{ results: Group[], totalCount }`, each with `id`, `name`, `orgId` | `PaginatedAtlasGroupView`, `Group` |
+
+Digest is a challenge and an answer, so the first request is expected to come
+back 401 with a `WWW-Authenticate` header and the second carries the response.
+The algorithm and `qop` are taken from the challenge rather than assumed, so a
+server asking for SHA-256 gets SHA-256 and one offering no `qop` gets the older
+RFC 2069 form.
+
+`daemon/src/integrations/atlas.test.ts` covers both halves: the specification's
+own worked example, and a stub that issues a real digest challenge. Seven
+deliberate mutations each fail it: splitting on the first `@`, a plain
+`application/json`, assuming MD5, ignoring `qop`, allowing an SRV host list,
+tolerating an unescaped `@`, and returning the password from the parser.
+
+**Not verified:** that cloud.mongodb.com behaves as its own document says, and
+in particular which digest algorithm and `qop` it actually offers — the code
+follows the challenge, so it should not matter, but nothing here has a key to
+confirm it. Service-account OAuth, the other scheme the document names, is not
+implemented. `readonly` is an attestation here too, for the same reason as AWS.
 
 ## Things the walkthroughs found
 
