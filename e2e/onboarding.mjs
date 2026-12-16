@@ -2,9 +2,10 @@ import { open } from './drive.mjs';
 import { check, section, summary, wait } from './lib.mjs';
 import { call, closeRpc } from './rpc.mjs';
 import { mkdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 
 const DEMO_REPO = process.env.DEMO_REPO;
-const SCRATCH = process.env.SCRATCH ?? '/tmp/claude-0/s/414849943741/scratchpad';
+const SCRATCH = process.env.SCRATCH ?? process.env.HARNESS_HOME ?? tmpdir();
 // A folder that exists but holds no repository, so the "not a git repository"
 // branch is exercised rather than the "no such folder" one.
 const NOT_A_REPO = `${SCRATCH}/plain-folder`;

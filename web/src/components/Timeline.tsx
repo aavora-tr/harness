@@ -39,6 +39,7 @@ function summarise(e: HarnessEvent): string {
 
 export function Timeline() {
   const events = useStore((s) => s.timeline);
+  const loaded = useStore((s) => s.timelineLoaded);
   const [sources, setSources] = useState<string[]>([]);
   const [severities, setSeverities] = useState<string[]>([]);
 
@@ -67,8 +68,12 @@ export function Timeline() {
         <button class="btn sm ghost" onClick={() => void refreshTimeline(sources, severities)}>Refresh</button>
       </div>
 
-      {events.length === 0 ? (
-        <div class="empty-state">
+      {events.length === 0 && !loaded ? (
+        <div class="empty-state" data-testid="timeline-loading">
+          <h3>Loading…</h3>
+        </div>
+      ) : events.length === 0 ? (
+        <div class="empty-state" data-testid="timeline-empty">
           <h3>Nothing on the timeline yet</h3>
           <div>Connect a source, or set one to demo data, and events will land here.</div>
         </div>

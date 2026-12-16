@@ -25,6 +25,9 @@ export interface State {
   /** Text streaming in for the session's current assistant message. */
   streaming: Record<string, string>;
   timeline: HarnessEvent[];
+  /** False until the first timeline fetch answers, so an empty list is not
+   *  reported to the person as "nothing happened". */
+  timelineLoaded: boolean;
   projects: ProjectInfo[];
   integrations: Integration[];
   policy: Policy | null;
@@ -47,6 +50,7 @@ let state: State = {
   approvals: {},
   streaming: {},
   timeline: [],
+  timelineLoaded: false,
   projects: [],
   integrations: [],
   policy: null,
@@ -140,7 +144,7 @@ export async function refreshTimeline(
     sources: (sources?.length ? sources : null) as never,
     severities: (severities?.length ? severities : null) as never,
   }));
-  if (r) set({ timeline: r.events });
+  if (r) set({ timeline: r.events, timelineLoaded: true });
 }
 
 export async function loadHistory(id: string): Promise<void> {

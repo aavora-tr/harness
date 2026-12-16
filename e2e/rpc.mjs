@@ -2,10 +2,12 @@
 // corroborated against the real server state rather than the UI's view of it.
 import { createRequire } from 'node:module';
 import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
+const here = dirname(fileURLToPath(import.meta.url));
 const require_ = createRequire(import.meta.url);
-const WebSocket = require_('/home/user/harness/daemon/node_modules/ws');
+const WebSocket = require_(join(here, '../daemon/node_modules/ws'));
 
 const info = JSON.parse(readFileSync(join(process.env.HARNESS_HOME, 'daemon.json'), 'utf8'));
 

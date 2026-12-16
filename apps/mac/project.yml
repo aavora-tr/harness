@@ -1,0 +1,45 @@
+# XcodeGen project. `make app` regenerates Harness.xcodeproj from this, so the
+# project file itself is not checked in and cannot drift from the sources.
+name: Harness
+options:
+  bundleIdPrefix: dev.harness
+  deploymentTarget:
+    macOS: "14.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    ENABLE_HARDENED_RUNTIME: YES
+    CODE_SIGN_STYLE: Automatic
+    SWIFT_STRICT_CONCURRENCY: complete
+
+targets:
+  Harness:
+    type: application
+    platform: macOS
+    sources:
+      - path: Harness
+    info:
+      path: Harness/Info.plist
+      properties:
+        CFBundleName: Harness
+        CFBundleDisplayName: Harness
+        LSMinimumSystemVersion: "14.0"
+        NSHumanReadableCopyright: ""
+        # The daemon listens on loopback only; no incoming connections are served.
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+    entitlements:
+      path: Harness/Harness.entitlements
+      properties:
+        # The app talks to its own daemon on 127.0.0.1 and reads the user's
+        # repositories, so it is not sandboxed. It asks for nothing else.
+        com.apple.security.app-sandbox: false
+        com.apple.security.network.client: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.harness.app
+    # The daemon is copied in by `make app` after the Node bundle is built.

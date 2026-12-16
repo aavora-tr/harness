@@ -176,6 +176,10 @@ section('The timeline records what happened');
 
 await t('nav-timeline').click();
 await page.waitForSelector('[data-testid="timeline"]');
+// It must say it is loading rather than claiming there is nothing.
+await page.waitForFunction(() =>
+  document.querySelector('[data-testid="timeline-row"]')
+  || document.querySelector('[data-testid="timeline-empty"]'), undefined, { timeout: 10000 });
 const rows = await page.locator('[data-testid="timeline-row"]').count();
 check('the timeline has entries', rows > 0, `${rows} rows`);
 const timelineText = await t('timeline').innerText();

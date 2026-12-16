@@ -43,7 +43,13 @@ export async function startServer(
 
   http.on('upgrade', (req, socket, head) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
-    const token = url.searchParams.get('token') ?? '';
+    // A native client sends the token on the upgrade, where it cannot end up
+    // in a logged URL. A browser cannot set headers on a WebSocket, so the
+    // query parameter stays for the web client, which strips it from the
+    // address bar as soon as it has it.
+    const header = req.headers.authorization ?? '';
+    const bearer = header.toLowerCase().startsWith('bearer ') ? header.slice(7).trim() : '';
+    const token = bearer || url.searchParams.get('token') || '';
     if (!safeEqual(token, daemon.token)) {
       daemon.log.warn({ ip: req.socket.remoteAddress }, 'rejected websocket: bad token');
       socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');

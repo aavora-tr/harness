@@ -5,9 +5,10 @@ const require_ = createRequire(import.meta.url);
 const { chromium } = require_(process.env.PLAYWRIGHT_PATH ?? '/opt/node-tools/node_modules/playwright');
 import { readFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 
 const HOME = process.env.HARNESS_HOME;
-const SHOTS = process.env.SHOTS ?? '/tmp/claude-0/s/414849943741/scratchpad/shots';
+const SHOTS = process.env.SHOTS ?? join(process.env.HARNESS_HOME ?? tmpdir(), 'shots');
 mkdirSync(SHOTS, { recursive: true });
 
 const info = JSON.parse(readFileSync(join(HOME, 'daemon.json'), 'utf8'));
