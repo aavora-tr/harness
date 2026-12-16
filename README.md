@@ -52,9 +52,9 @@ it is a reviewed draft rather than a tested client. See
 make check
 ```
 
-- 95 unit tests across the protocol, the policy engine, the store, sessions,
-  discovery, the scrubber, the publishing path and the Meticulous API
-  contract.
+- 138 unit tests across the protocol, the policy engine, the store, sessions,
+  discovery, the scrubber, the publishing path, and a contract test per
+  connector (Sentry, Better Stack, Meticulous, GitHub, AWS, Atlas).
 - 100 checks driving the real daemon and the real web client in a real
   browser: onboarding (41), sessions and approvals (32), on-call (27).
 - A leak check that greps the database, its write-ahead log and the logs for
