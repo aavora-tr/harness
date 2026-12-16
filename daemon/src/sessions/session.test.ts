@@ -301,3 +301,37 @@ describe('many sessions at once', () => {
     expect(td.daemon.store.needsActionCount()).toBe(1);
   });
 });
+
+describe('the terminal escape hatch', () => {
+  it('hands the session over and refuses to talk to it meanwhile', async () => {
+    const { td, mgr, repo } = setup();
+    const s = await mgr.create({ project: repo, prompt: 'Hello.' });
+    await waitState(td, s.id, 'ready-for-review');
+
+    const command = await mgr.holdForTerminal(s.id);
+    // The command drops the person into the session's own worktree, not the
+    // project, so a terminal and an agent never share a checkout.
+    expect(command).toContain(s.worktreePath!);
+    expect(command).toMatch(/claude/);
+
+    const held = td.daemon.store.getSession(s.id)!;
+    expect(held.terminalHeld).toBe(true);
+
+    // Two owners of one worktree is the thing to avoid.
+    await expect(mgr.send(s.id, 'are you there?')).rejects.toThrow(/terminal/i);
+
+    await mgr.releaseTerminal(s.id);
+    expect(td.daemon.store.getSession(s.id)!.terminalHeld).toBe(false);
+  });
+
+  it('resumes the same agent session in the terminal when there is one', async () => {
+    const { td, mgr, repo } = setup();
+    const s = await mgr.create({ project: repo, prompt: 'Hello.' });
+    await waitState(td, s.id, 'ready-for-review');
+    const sdkSession = td.daemon.store.getSession(s.id)!.sdkSession;
+    expect(sdkSession).toBeTruthy();
+
+    const command = await mgr.holdForTerminal(s.id);
+    expect(command).toContain(`--resume ${sdkSession}`);
+  });
+});

@@ -311,6 +311,9 @@ export class OncallOrchestrator {
       url: template.url,
       payload: { ...template, id: incidentId, monitorId: `${template.monitorId}-${incidentId}` },
       dedupeKey: incidentId,
+      // A simulated incident is fabricated by definition: it must never send a
+      // real model after evidence that does not exist.
+      demo: true,
     });
     return incidentId;
   }
