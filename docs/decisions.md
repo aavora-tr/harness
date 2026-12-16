@@ -119,13 +119,55 @@ could not:
 4. **OAuth against real MCP servers.** Discovery, dynamic client registration
    and PKCE are implemented to the spec in
    `daemon/src/integrations/oauth.ts`, and never run against a live server.
-5. **The Better Stack and Meticulous REST endpoints.** Sentry's and GitHub's
-   were checked against their public documentation. **Meticulous's is a
-   guess** — treat `daemon/src/pollers/real.ts` as unconfirmed for that one
-   connector until someone runs it with a real token.
+5. **The Better Stack REST endpoint.** Sentry's and GitHub's were checked
+   against their public documentation; Better Stack's was not, and is
+   unconfirmed until someone runs it with a real token.
+
+   Meticulous's **was** a guess and is no longer one: see below.
 6. **`gh pr create` against GitHub.** It is tested against a real bare git
    remote and a recording `gh` that captures the exact argv, which proves the
    arguments and that nothing merges, but not GitHub's own behaviour.
+
+## The Meticulous API
+
+This was a guess in the first delivery — an invented `/api/v1/test-runs` with
+a `Bearer` header, a flat array, and fields called `url`, `branch` and
+`failed`. Nearly every detail was wrong.
+
+It is now read out of the published `@alwaysmeticulous/client` package rather
+than from documentation, which is the vendor's own code and so cannot be
+stale in the way a doc page can:
+
+| Thing | Value | Where it came from |
+| --- | --- | --- |
+| Base URL | `https://app.meticulous.ai/api/` | `dist/http-request.js`, `BASE_API_URL` |
+| List runs | `GET agent/projects/test-runs` | `dist/api/agent-test-runs.api.js` |
+| Auth | `Authorization: <token>` — **no `Bearer`** | `dist/client.js`, `headers.authorization = sentToken` |
+| Identity | `GET agent/whoami` | `dist/api/agent.api.js` |
+| Response | `{ testRuns: TestRunListItem[], notes?: string[] }` | `dist/api/agent-test-runs.types.d.ts` |
+| Run fields | `id`, `createdAt`, `status`, `commitSha`, `prNumber?`, `diffCount?` | same |
+| Statuses | `PreProcessing`, `Scheduled`, `Running`, `Partial`, `PostProcessing`, `Success`, `Failure`, `Aborted`, `Skipped`, `ExecutionError`, `Deferred`, `ResultsReused` | `@alwaysmeticulous/api`, `test-run.types.d.ts` |
+| In progress | `PreProcessing`, `Scheduled`, `Running`, `PostProcessing` | `dist/api/test-run.constants.js` |
+| Paging | `limit` (default 100), `offset`, `createdSince` (a date) | `agent-test-runs.types.d.ts` |
+| Run link | `/organizations/<org>/projects/<project>/test-runs/<id>` | CLI reference |
+
+The bare token is the detail worth noticing: every other connector here takes
+`Bearer`, so the plausible guess was the wrong one.
+
+`daemon/src/pollers/meticulous.test.ts` pins the path, the parameters, the
+header and the response handling against a stub that answers in the
+documented shape. Two deliberate mutations — putting `Bearer` back, and
+restoring the old path — each fail it.
+
+**Still not verified:** that app.meticulous.ai behaves the way its own client
+package says. That needs a real token, which this machine does not have. The
+`project` slug comes from `agent/whoami`'s `selectedProject` and is stored on
+the integration row; a token with no default project polls nothing and says
+so in the connector card.
+
+Worth knowing for later: the package also reveals an MCP endpoint at
+`https://app.meticulous.ai/api/mcp`. Harness already speaks MCP, so that is
+probably a better integration than polling, and is not built.
 
 ## Things the walkthroughs found
 
@@ -142,3 +184,18 @@ Kept here because they are the argument for having built it this way:
    emitted in its own pass and nested afterwards.
 6. The scrubber redacted `src/billing/resolvePlan.ts` as a high-entropy
    string, which would have destroyed the evidence triage depends on.
+
+Each of the six now has a regression test, and each of those tests was
+checked by reintroducing the original bug and watching it fail:
+
+| Bug | Test |
+| --- | --- |
+| Grant covered the whole shell | `sessions/session.test.ts` — "a session grant for one command does not cover a different one" |
+| Reopen marked a session errored | `sessions/session.test.ts` — "a replaced runner does not error the session it was replaced in" |
+| Slash menu lost the person's commands | `catalog.test.ts` — three tests on merging the two lists |
+| Simulated incident not marked demo | `oncall/publish.test.ts` — "a simulated incident is marked as demo data" |
+| Dangling `$ref`s in the schema | `protocol.test.ts` — "resolves every reference it contains" |
+| Scrubber ate a file path | `oncall/scrub.test.ts` — "leaves ordinary prose, paths and versions alone" |
+
+A test that has never been seen to fail is a guess about what it covers, so
+each was mutation-checked rather than taken on trust.

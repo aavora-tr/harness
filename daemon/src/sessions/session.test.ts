@@ -335,3 +335,37 @@ describe('the terminal escape hatch', () => {
     expect(command).toContain(`--resume ${sdkSession}`);
   });
 });
+
+describe('a replaced runner', () => {
+  it('does not error the session it was replaced in', async () => {
+    // Closing a session kills its child. That exit callback can land after the
+    // session has been reopened with a fresh runner, and it used to look up
+    // the live entry by session id, find the new one and wipe it — leaving a
+    // healthy session marked errored. The race is reproduced here directly:
+    // the old runner's exit is fired after the reopen.
+    const { td, mgr, repo } = setup();
+    const s = await mgr.create({ project: repo, prompt: 'Hello.' });
+    await waitState(td, s.id, 'ready-for-review');
+
+    const live = (mgr as unknown as {
+      live: Map<string, { runner: { exits?: ((c: number | null) => void)[] } }>;
+    }).live;
+    const oldRunner = live.get(s.id)!.runner as unknown as {
+      exits: ((c: number | null) => void)[];
+    };
+    const oldExits = [...oldRunner.exits];
+
+    await mgr.close(s.id, { removeWorktree: false });
+    await mgr.reopen(s.id);
+    const afterReopen = td.daemon.store.getSession(s.id)!.state;
+    expect(afterReopen).not.toBe('archived');
+
+    // The old child finally dies, late.
+    for (const exit of oldExits) exit(0);
+    await new Promise((r) => setTimeout(r, 50));
+
+    expect(td.daemon.store.getSession(s.id)!.state).not.toBe('errored');
+    // And the reopened session is still usable.
+    expect(live.has(s.id)).toBe(true);
+  });
+});

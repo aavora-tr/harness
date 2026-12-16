@@ -44,7 +44,11 @@ export class PollerRunner {
       case 'sentry':
         return demo ? new DemoSentryPoller() : new SentryPoller(token, () => row?.org ?? null);
       case 'meticulous':
-        return demo ? new DemoMeticulousPoller() : new MeticulousPoller(token);
+        // The integration row's `org` holds the `organization/project` slug
+        // that `agent/whoami` reported when the token was tested.
+        return demo
+          ? new DemoMeticulousPoller()
+          : new MeticulousPoller(token, async () => row?.org ?? null);
       default:
         return null;
     }

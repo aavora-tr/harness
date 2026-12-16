@@ -2,8 +2,16 @@ import type { EventSource } from '@harness/protocol';
 import { RateLimited, parseRetryAfter, type Poller, type PollResult, type PolledEvent } from './base.js';
 
 async function get(url: string, token: string): Promise<unknown> {
+  return await getWithAuth(url, `Bearer ${token}`);
+}
+
+/**
+ * Not every API wants `Bearer`. Meticulous sends the token bare, so the
+ * authorization value is passed in whole rather than assembled here.
+ */
+async function getWithAuth(url: string, authorization: string): Promise<unknown> {
   const res = await fetch(url, {
-    headers: { authorization: `Bearer ${token}`, accept: 'application/json' },
+    headers: { authorization, accept: 'application/json' },
     signal: AbortSignal.timeout(20_000),
   });
   if (res.status === 429) {
@@ -91,24 +99,103 @@ export class SentryPoller implements Poller {
 export class MeticulousPoller implements Poller {
   readonly source: EventSource = 'meticulous';
   readonly demo = false;
-  constructor(private readonly getToken: () => Promise<string | null>) {}
+  constructor(
+    private readonly getToken: () => Promise<string | null>,
+    /** The `organization/project` slug. When absent the token's own project is used. */
+    private readonly getProject: () => Promise<string | null> = async () => null,
+  ) {}
 
   async poll(cursor: string | null): Promise<PollResult> {
     const token = await this.getToken();
     if (!token) return { events: [], cursor: cursor ?? '' };
-    const body = await get('https://app.meticulous.ai/api/v1/test-runs', token) as
-      { id: string; status?: string; createdAt?: string; url?: string; branch?: string }[];
+
     const since = cursor ? Number(cursor) : 0;
-    const events = (Array.isArray(body) ? body : [])
+    const url = new URL(`${METICULOUS_API}agent/projects/test-runs`);
+    url.searchParams.set('limit', '50');
+    url.searchParams.set('latestPerPullRequest', 'true');
+    url.searchParams.set('includeDiffCount', 'true');
+    const project = await this.getProject();
+    if (project) url.searchParams.set('project', project);
+    // `createdSince` is a date, so it narrows the page server-side; the exact
+    // cut is made below against the cursor, which is a millisecond timestamp.
+    if (since) url.searchParams.set('createdSince', new Date(since).toISOString().slice(0, 10));
+
+    const body = await meticulousGet(url.toString(), token) as MeticulousTestRunsResponse;
+    const runs = Array.isArray(body?.testRuns) ? body.testRuns : [];
+
+    const events = runs
+      .filter((r) => !IN_PROGRESS_STATUSES.has(r.status))
       .filter((r) => (Date.parse(r.createdAt ?? '') || 0) > since)
       .map<PolledEvent>((r) => ({
         type: 'testrun.finished',
-        severity: r.status === 'failed' ? 'warning' : 'info',
+        severity: FAILED_STATUSES.has(r.status) ? 'warning' : 'info',
         occurredAt: Date.parse(r.createdAt ?? '') || Date.now(),
-        url: r.url ?? null,
-        payload: { id: r.id, status: r.status, branch: r.branch },
+        url: testRunUrl(project, r.id),
+        payload: {
+          id: r.id,
+          status: r.status,
+          commitSha: r.commitSha,
+          prNumber: r.prNumber ?? null,
+          diffCount: r.diffCount ?? null,
+        },
         dedupeKey: r.id,
       }));
+
     return { events, cursor: String(Date.now()) };
   }
+}
+
+/* ------------------------------------------------------------------ */
+/* Meticulous                                                          */
+/*                                                                     */
+/* Taken from the published @alwaysmeticulous/client package rather    */
+/* than from documentation: dist/http-request.js for the base URL,     */
+/* dist/client.js for the header, dist/api/agent-test-runs.api.js for  */
+/* the path and parameters, and dist/api/agent-test-runs.types.d.ts    */
+/* for the response.                                                   */
+/* ------------------------------------------------------------------ */
+
+export const METICULOUS_API = 'https://app.meticulous.ai/api/';
+
+/** A run that has not finished yet, so it is not worth reporting. */
+export const IN_PROGRESS_STATUSES = new Set([
+  'PreProcessing', 'Scheduled', 'Running', 'PostProcessing',
+]);
+
+/** A finished run that a person would want to look at. */
+export const FAILED_STATUSES = new Set([
+  'Failure', 'ExecutionError', 'Aborted',
+]);
+
+export interface MeticulousTestRun {
+  id: string;
+  createdAt: string;
+  status: string;
+  commitSha: string;
+  prNumber?: string;
+  baseTestRunId?: string;
+  diffCount?: number;
+  checkWarningCount?: number;
+  checkFailureCount?: number;
+  durationSeconds?: number;
+}
+
+export interface MeticulousTestRunsResponse {
+  testRuns: MeticulousTestRun[];
+  /** Free-text caveats the backend attaches to an otherwise normal answer. */
+  notes?: string[];
+}
+
+/** Meticulous takes the token bare, with no `Bearer` prefix. */
+export async function meticulousGet(url: string, token: string): Promise<unknown> {
+  return await getWithAuth(url, token);
+}
+
+/** The web address of a run, for the timeline's "open" link. */
+export function testRunUrl(projectSlug: string | null, testRunId: string): string | null {
+  if (!projectSlug) return null;
+  const [org, project] = projectSlug.split('/');
+  if (!org || !project) return null;
+  return `https://app.meticulous.ai/organizations/${encodeURIComponent(org)}`
+    + `/projects/${encodeURIComponent(project)}/test-runs/${encodeURIComponent(testRunId)}`;
 }

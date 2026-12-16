@@ -5,6 +5,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { IntegrationId } from '@harness/protocol';
 import { connectorById, demoTools, type RawTool } from './registry.js';
+import { METICULOUS_API, meticulousGet } from '../pollers/real.js';
 import { demoIncidents, demoSentryIssues, demoMeticulousRuns } from './mock/fixtures.js';
 
 const exec = promisify(execFile);
@@ -113,11 +114,54 @@ export const betterstackProvider: ConnectorProvider = {
 export const meticulousProvider: ConnectorProvider = {
   async test(ctx) {
     if (!ctx.secret) throw new Error('no Meticulous token stored');
-    const runs = await getJson('https://app.meticulous.ai/api/v1/test-runs', ctx.secret) as unknown[];
+    // `whoami` says what the token actually is, which decides what to tell
+    // the user about its reach. See daemon/src/pollers/real.ts for where the
+    // endpoints and the bare-token header come from.
+    const who = await meticulousGet(`${METICULOUS_API}agent/whoami`, ctx.secret) as {
+      authenticatedVia?: 'oauth' | 'project-api-token';
+      email?: string;
+      organizations?: { name: string; role: string | null }[];
+      selectedProject?: string | null;
+    };
+
+    // `selectedProject` is an `organization/project` slug. It is kept whole in
+    // `org`, because that is the scope the token actually has and the value
+    // the poller needs; the organization alone would not identify a project.
+    const project = who.selectedProject ?? null;
+    const org = project ?? who.organizations?.[0]?.name ?? null;
+    const viaToken = who.authenticatedVia === 'project-api-token';
+
+    const limitations: string[] = [];
+    if (!project) {
+      limitations.push('No default project is set, so test runs cannot be polled until one is '
+        + 'chosen with `meticulous auth set-project`.');
+    }
+    if (!viaToken) {
+      limitations.push('This is a user login rather than a project API token, so it carries '
+        + 'whatever that account can do, which is more than polling needs.');
+    }
+
+    let detail = viaToken
+      ? 'project API token accepted'
+      : `signed in as ${who.email ?? 'a user account'}`;
+    if (project) {
+      const runs = await meticulousGet(
+        `${METICULOUS_API}agent/projects/test-runs?limit=1&project=${encodeURIComponent(project)}`,
+        ctx.secret,
+      ) as { testRuns?: unknown[] };
+      detail += `; ${project} has ${runs.testRuns?.length ? 'recent' : 'no recent'} test runs`;
+    }
+
     return {
-      account: 'Meticulous project token', org: null, role: null,
-      readonly: true, limitations: [],
-      detail: `token works; ${Array.isArray(runs) ? runs.length : 0} recent test run(s)`,
+      account: who.email ?? (viaToken ? 'Meticulous project token' : 'Meticulous account'),
+      org,
+      role: viaToken ? 'project token' : (who.organizations?.[0]?.role ?? null),
+      // Only read endpoints are ever called, but a token is not read-only by
+      // itself: a project API token is scoped to its project, a user login is
+      // not scoped at all.
+      readonly: viaToken,
+      limitations,
+      detail,
     };
   },
   async listTools() { return demoTools('meticulous'); },

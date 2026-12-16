@@ -149,3 +149,45 @@ describe('publishing a fix', () => {
     expect(JSON.stringify(shadow.payload)).toContain('resolvePlan');
   });
 });
+
+describe('a simulated incident', () => {
+  it('is marked as demo data, so no real model is sent after it', async () => {
+    // "Try it" fabricates an incident. There is nothing behind a demo
+    // connector for a real model to read, so a session started from one must
+    // be marked demo and run the scripted provider — otherwise the button
+    // spends real budget to report that it could not check anything.
+    const { repo } = repoWithOrigin();
+    const { t, oncall } = setup(true, repo);
+
+    await oncall.simulate('code');
+    const ok = await until(() =>
+      t.daemon.store.listSessions(true).some((s) => s.kind === 'oncall-triage'));
+    expect(ok).toBe(true);
+
+    const triage = t.daemon.store.listSessions(true).find((s) => s.kind === 'oncall-triage')!;
+    expect(triage.demo).toBe(true);
+    expect(t.daemon.usesMockProvider(triage.demo)).toBe(true);
+
+    // The fix session it spawns inherits that, rather than deciding again.
+    const spawned = await until(() =>
+      t.daemon.store.listSessions(true).some((s) => s.kind === 'oncall-fix'));
+    expect(spawned).toBe(true);
+    const fix = t.daemon.store.listSessions(true).find((s) => s.kind === 'oncall-fix')!;
+    expect(fix.demo).toBe(true);
+  });
+
+  it('decides the provider from the incident, not the kind of session', () => {
+    const { repo } = repoWithOrigin();
+    const { t } = setup(true, repo);
+    delete process.env.HARNESS_FORCE_PROVIDER;
+    try {
+      t.daemon.store.set('model_auth', 'local-claude');
+      // A real incident with model auth configured goes to the real model...
+      expect(t.daemon.usesMockProvider(false)).toBe(false);
+      // ...and a fabricated one never does.
+      expect(t.daemon.usesMockProvider(true)).toBe(true);
+    } finally {
+      process.env.HARNESS_FORCE_PROVIDER = 'mock';
+    }
+  });
+});
