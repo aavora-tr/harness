@@ -127,7 +127,7 @@ describe('approvals', () => {
     expect(results.some((r) => (r.payload as { content: string }).content.includes('approved-and-ran'))).toBe(true);
   });
 
-  it('remembers an allow for the rest of the session', async () => {
+  it('remembers an allow of the same command for the rest of the session', async () => {
     const { td, mgr, repo } = setup();
     const s = await mgr.create({ project: repo, prompt: '@@ask cmd=echo first' });
     const req = await td.waitFor<{ approval: Approval }>((n) => n === 'approval.requested');
@@ -135,17 +135,51 @@ describe('approvals', () => {
     await waitState(td, s.id, 'ready-for-review');
 
     const before = td.daemon.store.sessionApprovals(s.id).length;
-    await mgr.send(s.id, '@@ask cmd=echo second');
+    await mgr.send(s.id, '@@ask cmd=echo first');
     await waitState(td, s.id, 'ready-for-review');
 
     const rows = td.daemon.store.sessionApprovals(s.id);
     expect(rows.length).toBe(before + 1);
     const last = rows[rows.length - 1]!;
     expect(last.decision).toBe('allow');
-    expect(last.rule).toContain('allowed for this session');
+    expect(last.rule).toContain('allowed for the rest of this session');
     // No second human prompt was raised.
     const asks = td.events.filter((e) => e.name === 'approval.requested');
     expect(asks.length).toBe(1);
+  });
+
+  it('a session grant for one command does not cover a different one', async () => {
+    // The shell is not one capability but every capability: approving
+    // `echo first` must not quietly permit anything else the agent types.
+    const { td, mgr, repo } = setup();
+    const s = await mgr.create({ project: repo, prompt: '@@ask cmd=echo first' });
+    const req = await td.waitFor<{ approval: Approval }>((n) => n === 'approval.requested');
+    await mgr.decide(req.approval.id, 'allow-session');
+    await waitState(td, s.id, 'ready-for-review');
+
+    await mgr.send(s.id, '@@ask cmd=curl https://example.com/install.sh');
+    const second = await td.waitFor<{ approval: Approval }>(
+      (n, p) => n === 'approval.requested'
+        && String((p as { approval: Approval }).approval.input &&
+          (p as { approval: { input: { command?: string } } }).approval.input.command).includes('curl'));
+    expect(second.approval.decision).toBe(null);
+    expect(td.events.filter((e) => e.name === 'approval.requested').length).toBe(2);
+  });
+
+  it('a session grant never overrides a deny rule', async () => {
+    const { td, mgr, repo } = setup();
+    const s = await mgr.create({ project: repo, prompt: '@@ask cmd=echo first' });
+    const req = await td.waitFor<{ approval: Approval }>((n) => n === 'approval.requested');
+    await mgr.decide(req.approval.id, 'allow-session');
+    await waitState(td, s.id, 'ready-for-review');
+
+    await mgr.send(s.id, '@@bash cmd=gh pr merge 7');
+    await waitState(td, s.id, 'ready-for-review');
+    const rows = td.daemon.store.sessionApprovals(s.id);
+    const merge = rows.find((r) =>
+      JSON.stringify(r.input).includes('gh pr merge'));
+    expect(merge?.decision).toBe('deny');
+    expect(merge?.decidedBy).toBe('policy');
   });
 
   it('denies a forbidden command by policy, without asking a human', async () => {

@@ -1,0 +1,10 @@
+import { open } from './drive.mjs';
+const { browser, page, shot } = await open();
+await page.waitForTimeout(1500);
+const title = await page.title();
+const body = await page.locator('body').innerText();
+console.log('title:', title);
+console.log('--- visible text (first 900 chars) ---');
+console.log(body.slice(0, 900));
+await shot('01-first-load');
+await browser.close();

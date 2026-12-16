@@ -54,6 +54,21 @@ export class Daemon {
     return this.store.getBool('demo_mode', false);
   }
 
+  /**
+   * Whether a session runs the scripted provider rather than the real model.
+   *
+   * A demo session's evidence exists only in the fixtures, so there is nothing
+   * behind the connector for a real model to read: it would spend budget and
+   * could only report, honestly, that it could not check anything. The same
+   * goes for a machine with no model auth configured yet.
+   */
+  usesMockProvider(demo: boolean): boolean {
+    if (process.env.HARNESS_FORCE_PROVIDER === 'mock') return true;
+    if (process.env.HARNESS_FORCE_PROVIDER === 'sdk') return false;
+    if (this.store.get('model_auth') === null) return true;
+    return demo || this.demoMode;
+  }
+
   setPolicy(policy: Policy): void {
     savePolicy(this.policyFile, policy);
     this.policyEngine.replace({ policy, valid: true, error: null });

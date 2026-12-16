@@ -29,6 +29,9 @@ importers:
       '@harness/protocol':
         specifier: workspace:*
         version: link:../packages/protocol
+      '@modelcontextprotocol/sdk':
+        specifier: ^1.32.2
+        version: 1.32.2(zod@3.25.76)
       chokidar:
         specifier: ^4.0.1
         version: 4.0.3

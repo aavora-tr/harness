@@ -1,0 +1,213 @@
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { readFileSync, existsSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import type { IntegrationId } from '@harness/protocol';
+import { connectorById, demoTools, type RawTool } from './registry.js';
+import { demoIncidents, demoSentryIssues, demoMeticulousRuns } from './mock/fixtures.js';
+
+const exec = promisify(execFile);
+
+export interface Identity {
+  account: string | null;
+  org: string | null;
+  role: string | null;
+  readonly: boolean;
+  limitations: string[];
+  detail: string;
+}
+
+export interface ProviderContext {
+  /** The stored credential, if this connector has one. */
+  secret: string | null;
+  fields: Record<string, string>;
+}
+
+export interface ConnectorProvider {
+  test(ctx: ProviderContext): Promise<Identity>;
+  listTools(ctx: ProviderContext): Promise<RawTool[]>;
+}
+
+const DEMO_LIMIT = 'Demo data. Nothing here came from a real account.';
+
+/** Demo provider: no network, deterministic, clearly labelled. */
+export function demoProvider(id: IntegrationId): ConnectorProvider {
+  return {
+    async test(): Promise<Identity> {
+      const counts: Record<IntegrationId, string> = {
+        betterstack: `${demoIncidents().length} demo incidents available`,
+        sentry: `${demoSentryIssues().length} demo issues available`,
+        meticulous: `${demoMeticulousRuns().length} demo test runs available`,
+        github: 'demo repository demo/api',
+        aws: 'demo account 000000000000',
+        atlas: 'demo cluster cluster0',
+      };
+      return {
+        account: 'demo@example.com',
+        org: 'demo-org',
+        role: 'Member',
+        readonly: true,
+        limitations: [DEMO_LIMIT],
+        detail: counts[id],
+      };
+    },
+    async listTools(): Promise<RawTool[]> { return demoTools(id); },
+  };
+}
+
+async function getJson(url: string, token: string): Promise<unknown> {
+  const res = await fetch(url, {
+    headers: { authorization: `Bearer ${token}`, accept: 'application/json' },
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+  return await res.json();
+}
+
+export const sentryProvider: ConnectorProvider = {
+  async test(ctx) {
+    if (!ctx.secret) throw new Error('no Sentry token stored');
+    const host = ctx.fields.host || 'https://sentry.io';
+    const me = await getJson(`${host}/api/0/auth/`, ctx.secret) as {
+      user?: { email?: string; username?: string };
+    };
+    const orgs = await getJson(`${host}/api/0/organizations/`, ctx.secret) as { slug?: string }[];
+    const org = orgs[0]?.slug ?? null;
+    let role: string | null = null;
+    const limitations: string[] = [];
+    if (org) {
+      try {
+        const members = await getJson(`${host}/api/0/organizations/${org}/members/?query=me`, ctx.secret) as
+          { role?: string }[];
+        role = members[0]?.role ?? null;
+      } catch { /* the token may not carry member:read */ }
+    }
+    if (role && !['owner', 'manager', 'admin'].includes(role)) {
+      limitations.push(`Sentry role: ${role}, so webhooks are unavailable; polling instead.`);
+    }
+    return {
+      account: me.user?.email ?? me.user?.username ?? 'unknown',
+      org, role, readonly: true, limitations,
+      detail: `signed in as ${me.user?.email ?? 'unknown'} in ${orgs.length} organisation(s)`,
+    };
+  },
+  async listTools() { return demoTools('sentry'); },
+};
+
+export const betterstackProvider: ConnectorProvider = {
+  async test(ctx) {
+    if (!ctx.secret) throw new Error('no Better Stack token stored');
+    const incidents = await getJson(
+      'https://uptime.betterstack.com/api/v2/incidents?per_page=1', ctx.secret,
+    ) as { data?: unknown[] };
+    return {
+      account: 'Better Stack API token', org: null, role: null,
+      readonly: true, limitations: [],
+      detail: `token works; ${incidents.data?.length ?? 0} incident(s) in the first page`,
+    };
+  },
+  async listTools() { return demoTools('betterstack'); },
+};
+
+export const meticulousProvider: ConnectorProvider = {
+  async test(ctx) {
+    if (!ctx.secret) throw new Error('no Meticulous token stored');
+    const runs = await getJson('https://app.meticulous.ai/api/v1/test-runs', ctx.secret) as unknown[];
+    return {
+      account: 'Meticulous project token', org: null, role: null,
+      readonly: true, limitations: [],
+      detail: `token works; ${Array.isArray(runs) ? runs.length : 0} recent test run(s)`,
+    };
+  },
+  async listTools() { return demoTools('meticulous'); },
+};
+
+export const githubProvider: ConnectorProvider = {
+  async test() {
+    try {
+      const { stdout } = await exec('gh', ['api', 'user', '--jq', '.login']);
+      const login = stdout.trim();
+      return {
+        account: login, org: null, role: null,
+        readonly: false,
+        limitations: ['Writes are limited to pushing branches and opening draft pull requests.'],
+        detail: `gh is signed in as ${login}`,
+      };
+    } catch (e) {
+      throw new Error(`gh is not signed in: ${(e as Error).message}`);
+    }
+  },
+  async listTools() { return demoTools('github'); },
+};
+
+export function awsProfiles(): string[] {
+  const out = new Set<string>();
+  for (const file of [join(homedir(), '.aws', 'config'), join(homedir(), '.aws', 'credentials')]) {
+    if (!existsSync(file)) continue;
+    try {
+      for (const line of readFileSync(file, 'utf8').split('\n')) {
+        const m = /^\[(?:profile\s+)?([^\]]+)\]/.exec(line.trim());
+        if (m?.[1]) out.add(m[1]);
+      }
+    } catch { /* ignore */ }
+  }
+  return [...out];
+}
+
+export const awsProvider: ConnectorProvider = {
+  async test(ctx) {
+    const profile = ctx.fields.profile;
+    if (!profile) throw new Error('no AWS profile chosen');
+    const { stdout } = await exec('aws', ['sts', 'get-caller-identity', '--profile', profile, '--output', 'json']);
+    const id = JSON.parse(stdout) as { Account?: string; Arn?: string };
+    const confirmedReadonly = ctx.fields.readonly === 'true';
+    return {
+      account: id.Arn ?? null, org: id.Account ?? null, role: profile,
+      readonly: confirmedReadonly,
+      limitations: confirmedReadonly
+        ? []
+        : ['Not confirmed read-only, so on-call mode will not use this profile.'],
+      detail: `profile ${profile} resolves to ${id.Arn ?? 'an unknown identity'}`,
+    };
+  },
+  async listTools() { return demoTools('aws'); },
+};
+
+export const atlasProvider: ConnectorProvider = {
+  async test(ctx) {
+    const uri = ctx.secret;
+    if (!uri) throw new Error('no Atlas connection string or API key stored');
+    if (!/^mongodb(\+srv)?:\/\//.test(uri)) {
+      throw new Error('that does not look like a MongoDB connection string');
+    }
+    const host = /@([^/?]+)/.exec(uri)?.[1] ?? 'unknown host';
+    const confirmedReadonly = ctx.fields.readonly === 'true';
+    return {
+      account: host, org: null, role: ctx.fields.user ?? null,
+      readonly: confirmedReadonly,
+      limitations: confirmedReadonly
+        ? []
+        : ['Not confirmed read-only, so on-call mode will not use this connection.'],
+      detail: `connection string parsed for ${host}`,
+    };
+  },
+  async listTools() { return demoTools('atlas'); },
+};
+
+export function realProvider(id: IntegrationId): ConnectorProvider {
+  switch (id) {
+    case 'sentry': return sentryProvider;
+    case 'betterstack': return betterstackProvider;
+    case 'meticulous': return meticulousProvider;
+    case 'github': return githubProvider;
+    case 'aws': return awsProvider;
+    case 'atlas': return atlasProvider;
+  }
+}
+
+export function providerFor(id: IntegrationId, mode: 'demo' | 'real'): ConnectorProvider {
+  return mode === 'demo' ? demoProvider(id) : realProvider(id);
+}
+
+export { connectorById };

@@ -26,7 +26,7 @@ import {
  */
 
 interface Step {
-  kind: 'write' | 'bash' | 'read' | 'mcp' | 'ask' | 'question' | 'error' | 'text';
+  kind: 'write' | 'bash' | 'read' | 'mcp' | 'ask' | 'question' | 'error' | 'text' | 'triage' | 'fix';
   args: Record<string, string>;
 }
 
@@ -54,7 +54,7 @@ export function parseDirectives(prompt: string): Step[] {
       const next = positions[i + 1];
       args[cur.key] = rest.slice(cur.end, next ? next.at : undefined).trim();
     }
-    if (['write', 'bash', 'read', 'mcp', 'ask', 'question', 'error'].includes(kind)) {
+    if (['write', 'bash', 'read', 'mcp', 'ask', 'question', 'error', 'triage', 'fix'].includes(kind)) {
       steps.push({ kind: kind as Step['kind'], args });
     }
   }
@@ -207,7 +207,156 @@ class MockSession implements AgentSession {
 
       case 'mcp':
         return await this.tool(step.args.tool ?? 'mcp__demo__unknown', safeJson(step.args.args));
+
+      case 'triage':
+        return await this.runTriage(step);
+
+      case 'fix':
+        return await this.runFix(step);
     }
+  }
+
+  /**
+   * Gathers evidence in the order the spec requires (deploys, then Sentry,
+   * then logs), then reports a structured result. Every tool call goes
+   * through the real permission path, and the log excerpt it quotes is the
+   * scrubbed one, so a leaked credential would show up in the result.
+   */
+  private async runTriage(step: Step): Promise<boolean> {
+    const incidentId = step.args.incident ?? 'unknown';
+    const expect = (step.args.expect ?? 'unsure') as 'code' | 'infra' | 'unsure';
+
+    await this.stream('Gathering evidence before classifying.');
+
+    const deploys = await this.toolCapture('mcp__github__list_commits', { since: '1h' });
+    const issues = await this.toolCapture('mcp__sentry__list_issues', { statsPeriod: '1h' });
+    const logs = await this.toolCapture('mcp__aws__filter_log_events', { logGroup: '/aws/ecs/api' });
+
+    const evidence: { source: string; url: string | null; excerpt: string }[] = [];
+    if (deploys.ok) {
+      evidence.push({
+        source: 'github', url: 'https://github.com/demo/api/pull/412',
+        excerpt: deploys.text.slice(0, 300),
+      });
+    }
+    if (issues.ok) {
+      evidence.push({
+        source: 'sentry', url: 'https://sentry.io/organizations/demo/issues/1/',
+        excerpt: issues.text.slice(0, 300),
+      });
+    }
+    if (logs.ok) {
+      evidence.push({ source: 'cloudwatch', url: null, excerpt: logs.text.slice(0, 500) });
+    }
+
+    const byKind = {
+      code: {
+        summary: 'A deploy seven minutes before the alert added a tiered billing path that dereferences an undefined plan, and the health check now returns 500.',
+        confidence: 0.82,
+        suspectedCommit: 'a1b2c3d',
+        nextSteps: [
+          'Guard the undefined plan in resolvePlan and add a regression test.',
+          'Open a draft pull request against main for review.',
+        ],
+      },
+      infra: {
+        summary: 'Read latency on the primary rose above the alert threshold with no deploy in the window, which points at the cluster rather than the code.',
+        confidence: 0.74,
+        suspectedCommit: null,
+        nextSteps: [
+          'Check the Atlas performance advisor for a missing index.',
+          'Confirm whether the primary stepped down recently.',
+        ],
+      },
+      unsure: {
+        summary: 'TLS handshake failures at one edge, with no matching deploy and no matching Sentry issue. The evidence does not settle whether this is code or infrastructure.',
+        confidence: 0.35,
+        suspectedCommit: null,
+        nextSteps: ['A human should look at the edge certificate chain.'],
+      },
+    }[expect];
+
+    const result = {
+      classification: expect,
+      confidence: byKind.confidence,
+      summary: byKind.summary,
+      timeline: [
+        `Incident ${incidentId} opened.`,
+        'Checked deploys and merged pull requests in the last hour.',
+        'Checked Sentry issues first seen near the alert.',
+        'Read CloudWatch logs for the service.',
+      ],
+      evidence,
+      suspectedCommit: byKind.suspectedCommit,
+      nextSteps: byKind.nextSteps,
+    };
+
+    this.messages.push({ type: 'text', text: '', partial: false });
+    this.messages.push({
+      type: 'text',
+      text: `Classification complete.\n\n\u0060\u0060\u0060json\n${JSON.stringify(result, null, 2)}\n\u0060\u0060\u0060`,
+      partial: false,
+    });
+    this.messages.push({
+      type: 'result', isError: false, subtype: 'success',
+      text: 'Triage complete.', usdCost: this.cost, numTurns: this.turns,
+    });
+    return true;
+  }
+
+  /** Writes a fix plus a test, the way the fix session is meant to. */
+  private async runFix(step: Step): Promise<boolean> {
+    const file = step.args.file ?? 'src/billing/resolvePlan.ts';
+    const test = step.args.test ?? 'src/billing/resolvePlan.test.ts';
+    await this.stream('Writing a fix and a test.');
+    await this.tool('Write', {
+      file_path: file,
+      content: [
+        'export function resolvePlan(account) {',
+        '  // Guard the undefined plan that caused incident ' + (step.args.incident ?? '') + '.',
+        '  const plan = account?.plan;',
+        '  if (!plan) return { tier: "free" };',
+        '  return { tier: plan.tier };',
+        '}',
+        '',
+      ].join('\n'),
+    });
+    await this.tool('Write', {
+      file_path: test,
+      content: [
+        'import { resolvePlan } from "./resolvePlan";',
+        '',
+        'test("falls back to the free tier when the account has no plan", () => {',
+        '  expect(resolvePlan({}).tier).toBe("free");',
+        '});',
+        '',
+      ].join('\n'),
+    });
+    this.messages.push({
+      type: 'result', isError: false, subtype: 'success',
+      text: 'Fix and test written.', usdCost: this.cost, numTurns: this.turns,
+    });
+    return true;
+  }
+
+  /** Like tool(), but hands back what the tool returned. */
+  private async toolCapture(
+    name: string, input: Record<string, unknown>,
+  ): Promise<{ ok: boolean; text: string }> {
+    const use: ToolUse = { id: `tu_${randomUUID().slice(0, 8)}`, name, input };
+    this.messages.push({ type: 'tool_use', tool: use });
+    const answer = await this.canUseTool(name, input);
+    if (answer.behavior === 'deny') {
+      this.messages.push({
+        type: 'tool_result', toolUseId: use.id, isError: true,
+        content: `Permission denied: ${answer.message}`,
+      });
+      return { ok: false, text: '' };
+    }
+    const raw = await this.execute(name, input);
+    const text = this.opts.scrubToolResults ? await scrubText(raw) : raw;
+    this.messages.push({ type: 'tool_result', toolUseId: use.id, isError: false, content: text });
+    return { ok: true, text };
   }
 
   private async tool(name: string, input: Record<string, unknown>): Promise<boolean> {
@@ -229,7 +378,8 @@ class MockSession implements AgentSession {
     }
 
     try {
-      const content = await this.execute(name, input);
+      const raw = await this.execute(name, input);
+      const content = this.opts.scrubToolResults ? (await scrubText(raw)) : raw;
       this.messages.push({ type: 'tool_result', toolUseId: use.id, isError: false, content });
     } catch (e) {
       this.messages.push({
@@ -289,6 +439,12 @@ function safeJson(s: string | undefined): Record<string, unknown> {
 }
 
 const delay = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+/** Loaded lazily so the scrubber stays out of the interactive hot path. */
+async function scrubText(s: string): Promise<string> {
+  const { scrub } = await import('../oncall/scrub.js');
+  return scrub(s).text;
+}
 
 export class MockProvider implements AgentProvider {
   readonly name = 'mock';

@@ -40,6 +40,8 @@ export interface ProviderStartOptions {
   /** Model auth: when 'local-claude' no API key is injected and the spawned
    *  Claude Code process uses whatever account is already signed in there. */
   modelAuth: 'local-claude' | 'api-key';
+  /** On-call sessions scrub every tool result before the model sees it. */
+  scrubToolResults: boolean;
   demo: boolean;
 }
 

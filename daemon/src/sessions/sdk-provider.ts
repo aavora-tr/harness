@@ -92,6 +92,23 @@ class SdkSession implements AgentSession {
           : { behavior: 'deny' as const, message: answer.message };
       },
     };
+    if (this.opts.scrubToolResults) {
+      // Second line of defence: the model never sees an unscrubbed result.
+      const { scrubDeep } = await import('../oncall/scrub.js');
+      options.hooks = {
+        PostToolUse: [{
+          hooks: [async (input: Record<string, unknown>) => {
+            const { value } = scrubDeep(input.tool_response);
+            return {
+              hookSpecificOutput: {
+                hookEventName: 'PostToolUse',
+                updatedToolResponse: value,
+              },
+            };
+          }],
+        }],
+      };
+    }
     if (this.opts.agent) options.agent = this.opts.agent;
     if (this.opts.resume) options.resume = this.opts.resume;
     if (this.opts.maxTurns !== null) options.maxTurns = this.opts.maxTurns;
