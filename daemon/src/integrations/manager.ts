@@ -108,6 +108,15 @@ export class IntegrationManager {
 
     try {
       const identity = await provider.test(ctx);
+      // A test can discover non-secret settings — Sentry's region API base is
+      // only knowable once the organization has answered — so they are merged
+      // back into the stored fields rather than rediscovered on every poll.
+      if (identity.fields && Object.keys(identity.fields).length) {
+        this.d.store.set(
+          `integration.${id}.fields`,
+          JSON.stringify({ ...ctx.fields, ...identity.fields }),
+        );
+      }
       this.d.store.upsertIntegration({
         id,
         status: mode === 'demo' ? 'demo' : 'connected',

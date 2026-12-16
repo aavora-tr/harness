@@ -8,10 +8,18 @@ import { connectorById, demoTools, type RawTool } from './registry.js';
 import {
   METICULOUS_API, meticulousGet,
   BETTERSTACK_API, type BetterStackIncidentsResponse,
+  SENTRY_API_DEFAULT, sentryApiBase, type SentryOrganization,
 } from '../pollers/real.js';
 import { demoIncidents, demoSentryIssues, demoMeticulousRuns } from './mock/fixtures.js';
 
 const exec = promisify(execFile);
+
+/**
+ * `GH_PROMPT_DISABLED` turns off interactive prompting and `NO_COLOR` keeps
+ * ANSI escapes out of parsed output. Both are documented in `gh help
+ * environment`. Nothing here should ever wait for a person at a terminal.
+ */
+export const GH_ENV = { GH_PROMPT_DISABLED: '1', NO_COLOR: '1' } as const;
 
 export interface Identity {
   account: string | null;
@@ -20,6 +28,11 @@ export interface Identity {
   readonly: boolean;
   limitations: string[];
   detail: string;
+  /**
+   * Non-secret settings the test discovered, merged into the connector's
+   * stored fields. Sentry uses it for the organization's region API base.
+   */
+  fields?: Record<string, string>;
 }
 
 export interface ProviderContext {
@@ -72,28 +85,60 @@ async function getJson(url: string, token: string): Promise<unknown> {
 export const sentryProvider: ConnectorProvider = {
   async test(ctx) {
     if (!ctx.secret) throw new Error('no Sentry token stored');
-    const host = ctx.fields.host || 'https://sentry.io';
-    const me = await getJson(`${host}/api/0/auth/`, ctx.secret) as {
-      user?: { email?: string; username?: string };
-    };
-    const orgs = await getJson(`${host}/api/0/organizations/`, ctx.secret) as { slug?: string }[];
-    const org = orgs[0]?.slug ?? null;
-    let role: string | null = null;
+    // `GET /organizations/` is the only documented endpoint that says anything
+    // about who the token is. There is no whoami in the public schema, so the
+    // token is described by what it can reach rather than by a user. See
+    // daemon/src/pollers/real.ts for where the shapes come from.
+    const base = ctx.fields.apiBase || ctx.fields.host || SENTRY_API_DEFAULT;
+    const orgs = await getJson(
+      new URL('organizations/?per_page=100', base).toString(), ctx.secret,
+    ) as SentryOrganization[];
+    if (!orgs.length) {
+      throw new Error('the token can see no organizations, so there is nothing to poll');
+    }
+    const org = orgs[0]!;
+    const slug = org.slug ?? null;
+    const scopes = org.access ?? [];
     const limitations: string[] = [];
-    if (org) {
-      try {
-        const members = await getJson(`${host}/api/0/organizations/${org}/members/?query=me`, ctx.secret) as
-          { role?: string }[];
-        role = members[0]?.role ?? null;
-      } catch { /* the token may not carry member:read */ }
+
+    // `access` is the token's own scope list in that organization, which is a
+    // better answer than a role: a role has to be mapped to permissions, and
+    // the mapping is not in the schema.
+    const canRead = scopes.some((sc) => sc === 'event:read' || sc === 'event:admin' || sc === 'event:write');
+    if (scopes.length && !canRead) {
+      limitations.push('the token has no event:read scope, so issues cannot be listed');
     }
-    if (role && !['owner', 'manager', 'admin'].includes(role)) {
-      limitations.push(`Sentry role: ${role}, so webhooks are unavailable; polling instead.`);
+    const writes = scopes.filter((sc) => /:(write|admin)$/.test(sc));
+    if (writes.length) {
+      limitations.push(
+        `the token also holds ${writes.join(', ')}; the harness only ever reads, `
+        + 'but a read-only token would be a tighter fit',
+      );
     }
+    if (orgs.length > 1) {
+      limitations.push(
+        `the token reaches ${orgs.length} organizations; only ${slug ?? 'the first'} is polled`,
+      );
+    }
+
+    // An organization in the EU is not reachable on the US host. The region's
+    // own API base is reported by the organization, so it is stored rather
+    // than assumed, and the poller uses it.
+    const apiBase = sentryApiBase(org.links?.regionUrl);
+    if (!apiBase && !ctx.fields.apiBase) {
+      limitations.push('the organization reported no region URL, so the default host is used');
+    }
+
     return {
-      account: me.user?.email ?? me.user?.username ?? 'unknown',
-      org, role, readonly: true, limitations,
-      detail: `signed in as ${me.user?.email ?? 'unknown'} in ${orgs.length} organisation(s)`,
+      account: slug ? `Sentry token for ${org.name ?? slug}` : 'Sentry token',
+      org: slug,
+      // There is no documented way to ask the API for the token's own role.
+      role: null,
+      readonly: writes.length === 0,
+      limitations,
+      detail: `token works; ${orgs.length} organization(s), `
+        + `${scopes.length} scope(s) in ${slug ?? 'the first'}`,
+      fields: apiBase ? { apiBase } : undefined,
     };
   },
   async listTools() { return demoTools('sentry'); },
@@ -209,12 +254,31 @@ export const meticulousProvider: ConnectorProvider = {
 export const githubProvider: ConnectorProvider = {
   async test() {
     try {
-      const { stdout } = await exec('gh', ['api', 'user', '--jq', '.login']);
+      // `gh api user` is `GET /user` (users/get-authenticated in GitHub's
+      // published OpenAPI description), whose response always carries `login`.
+      // `--jq` is a documented flag of `gh api`. GH_PROMPT_DISABLED is a
+      // documented environment variable; without it gh may block on a prompt,
+      // which in on-call mode would hang with nobody watching.
+      const { stdout } = await exec(
+        'gh', ['api', 'user', '--jq', '.login'], { env: { ...process.env, ...GH_ENV } },
+      );
       const login = stdout.trim();
+      let scopes: string | null = null;
+      try {
+        // `gh auth status` prints the token's scopes. It is best-effort: a
+        // fine-grained token or GH_TOKEN reports none, which is not an error.
+        const { stdout: status } = await exec(
+          'gh', ['auth', 'status'], { env: { ...process.env, ...GH_ENV } },
+        );
+        scopes = /Token scopes:\s*(.*)/.exec(status)?.[1]?.trim() ?? null;
+      } catch { /* not fatal: the api call above already proved the token works */ }
       return {
         account: login, org: null, role: null,
         readonly: false,
-        limitations: ['Writes are limited to pushing branches and opening draft pull requests.'],
+        limitations: [
+          'Writes are limited to pushing branches and opening draft pull requests.',
+          ...(scopes ? [`gh token scopes: ${scopes}`] : []),
+        ],
         detail: `gh is signed in as ${login}`,
       };
     } catch (e) {

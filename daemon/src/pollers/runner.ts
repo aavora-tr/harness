@@ -2,7 +2,7 @@ import type { EventSource, IntegrationId } from '@harness/protocol';
 import type { Daemon } from '../core.js';
 import { Backoff, RateLimited, type Poller, type PolledEvent } from './base.js';
 import { DemoBetterStackPoller, DemoSentryPoller, DemoMeticulousPoller } from './demo.js';
-import { BetterStackPoller, SentryPoller, MeticulousPoller } from './real.js';
+import { BetterStackPoller, SentryPoller, MeticulousPoller, SENTRY_API_DEFAULT } from './real.js';
 
 export const POLL_INTERVAL_MS = 60_000;
 
@@ -31,6 +31,15 @@ export class PollerRunner {
 
   injectDemoIncident(e: PolledEvent): void { this.demoBetterStack.inject(e); }
 
+  /** The connector's non-secret settings, as the integrations manager stores them. */
+  private fieldsFor(id: IntegrationId): Record<string, string> {
+    try {
+      return JSON.parse(this.d.store.get(`integration.${id}.fields`) ?? '{}') as Record<string, string>;
+    } catch {
+      return {};
+    }
+  }
+
   private pollerFor(id: IntegrationId): Poller | null {
     const row = this.d.store.getIntegrationRow(id);
     const status = row?.status;
@@ -46,7 +55,11 @@ export class PollerRunner {
           ? this.demoBetterStack
           : new BetterStackPoller(token, async () => row?.org ?? null);
       case 'sentry':
-        return demo ? new DemoSentryPoller() : new SentryPoller(token, () => row?.org ?? null);
+        // The region API base was discovered when the token was tested; an
+        // organization in the EU is not reachable on the US host.
+        return demo
+          ? new DemoSentryPoller()
+          : new SentryPoller(token, () => row?.org ?? null, () => this.fieldsFor(id).apiBase ?? SENTRY_API_DEFAULT);
       case 'meticulous':
         // The integration row's `org` holds the `organization/project` slug
         // that `agent/whoami` reported when the token was tested.

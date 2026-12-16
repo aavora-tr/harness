@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { makeDaemon, tempRepo, tempDir, type TestDaemon } from '../testing.js';
 import { SessionManager } from '../sessions/manager.js';
 import { PollerRunner } from '../pollers/runner.js';
-import { OncallOrchestrator } from './orchestrator.js';
+import { OncallOrchestrator, defaultBranch } from './orchestrator.js';
 
 /**
  * The publishing path is the only thing Harness does that leaves this machine,
@@ -23,12 +23,17 @@ afterEach(() => {
 });
 
 /** A `gh` on PATH that records its arguments and answers like the real one. */
-function recordingGh(): { dir: string; calls: () => string[][] } {
+function recordingGh(): { dir: string; calls: () => string[][]; envs: () => Record<string, string | null>[] } {
   const dir = tempDir('harness-bin-');
   const log = join(dir, 'calls.jsonl');
+  const envLog = join(dir, 'env.jsonl');
   writeFileSync(join(dir, 'gh'), `#!/usr/bin/env node
 const { appendFileSync } = require('node:fs');
 appendFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.slice(2)) + '\\n');
+appendFileSync(${JSON.stringify(envLog)}, JSON.stringify({
+  GH_PROMPT_DISABLED: process.env.GH_PROMPT_DISABLED ?? null,
+  NO_COLOR: process.env.NO_COLOR ?? null,
+}) + '\\n');
 if (process.argv[2] === 'pr' && process.argv[3] === 'create') {
   console.log('https://github.com/demo/demo/pull/1');
 }
@@ -40,6 +45,10 @@ process.exit(0);
     calls: () => (existsSync(log)
       ? readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l) as string[])
       : []),
+    envs: () => (existsSync(envLog)
+      ? readFileSync(envLog, 'utf8').trim().split('\n').filter(Boolean)
+        .map((l) => JSON.parse(l) as Record<string, string | null>)
+      : []),
   };
 }
 
@@ -50,6 +59,9 @@ function repoWithOrigin(): { repo: string; origin: string } {
   execFileSync('git', ['init', '-q', '--bare', origin]);
   execFileSync('git', ['remote', 'add', 'origin', origin], { cwd: repo });
   execFileSync('git', ['push', '-q', '-u', 'origin', 'main'], { cwd: repo });
+  // `git clone` sets refs/remotes/origin/HEAD; `git remote add` does not, so
+  // it is set here to match what a real checkout looks like.
+  execFileSync('git', ['remote', 'set-head', 'origin', 'main'], { cwd: repo });
   return { repo, origin };
 }
 
@@ -72,6 +84,11 @@ function setup(shadow: boolean, repo: string) {
   const policy = t.daemon.policyEngine.policy;
   t.daemon.setPolicy({ ...policy, oncall: { ...policy.oncall, shadow } });
   return { t, sessions, oncall };
+}
+
+/** The on-call fix session's branch name. */
+function fixBranch(t: TestDaemon): string {
+  return t.daemon.store.listSessions(true).find((s) => s.kind === 'oncall-fix')!.branch!;
 }
 
 /** Every event belonging to the fix session, if one exists yet. */
@@ -108,6 +125,16 @@ describe('publishing a fix', () => {
     expect(create, `gh calls were ${JSON.stringify(calls)}`).toBeTruthy();
     // Safety invariant 1: a draft, always, and nothing that merges or releases.
     expect(create).toContain('--draft');
+    // Every flag `gh pr create` needs to run without prompting, plus an
+    // explicit base so an unattended pull request cannot inherit a target.
+    expect(create).toContain('--title');
+    expect(create).toContain('--body');
+    expect(create).toContain('--head');
+    expect(create!.slice(create!.indexOf('--head'))[1]).toBe(fixBranch(t));
+    expect(create).toContain('--base');
+    expect(create!.slice(create!.indexOf('--base'))[1]).toBe('main');
+    // Belt to those braces: gh must not be able to block on a prompt.
+    expect(gh.envs()[0]).toMatchObject({ GH_PROMPT_DISABLED: '1' });
     expect(calls.some((c) => c.join(' ').includes('pr merge'))).toBe(false);
     expect(calls.some((c) => c.join(' ').includes('release create'))).toBe(false);
     expect(calls.some((c) => c.join(' ').includes('workflow run'))).toBe(false);
@@ -189,5 +216,28 @@ describe('a simulated incident', () => {
     } finally {
       process.env.HARNESS_FORCE_PROVIDER = 'mock';
     }
+  });
+});
+
+/**
+ * `gh pr create` fills `--base` from the `gh-merge-base` branch config and
+ * then the repository's default branch. The harness names it instead, so the
+ * target of an unattended pull request is a decision rather than an
+ * inheritance — but only when it can be read, so gh's own fallback still
+ * applies in a checkout that has no origin/HEAD.
+ */
+describe('the base branch for a draft pull request', () => {
+  it('is read from origin/HEAD', async () => {
+    const { repo } = repoWithOrigin();
+    expect(await defaultBranch(repo)).toBe('main');
+  });
+
+  it('is null when origin/HEAD is not set, so gh falls back to its own default', async () => {
+    const repo = tempRepo({ 'README.md': '# demo\n' });
+    expect(await defaultBranch(repo)).toBeNull();
+  });
+
+  it('is null outside a repository', async () => {
+    expect(await defaultBranch(tempDir('harness-not-a-repo-'))).toBeNull();
   });
 });

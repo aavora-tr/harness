@@ -86,38 +86,67 @@ export class BetterStackPoller implements Poller {
   }
 }
 
+/**
+ * Sentry issues seen since the cursor timestamp.
+ *
+ * Checked against Sentry's published OpenAPI description
+ * (getsentry/sentry-api-schema, openapi-derefed.json) read in December 2026.
+ * docs/decisions.md carries the field-by-field citations.
+ */
 export class SentryPoller implements Poller {
   readonly source: EventSource = 'sentry';
   readonly demo = false;
   constructor(
     private readonly getToken: () => Promise<string | null>,
     private readonly getOrg: () => string | null,
+    /**
+     * The API base for the organization's region, ending in a slash. Sentry's
+     * schema gives the server as `https://{region}.sentry.io/api/0`, and an
+     * organization in the EU is not reachable on the US host, so this comes
+     * from `links.regionUrl` on the organization rather than being assumed.
+     */
+    private readonly getApiBase: () => string = () => SENTRY_API_DEFAULT,
   ) {}
 
   async poll(cursor: string | null): Promise<PollResult> {
     const token = await this.getToken();
     const org = this.getOrg();
     if (!token || !org) return { events: [], cursor: cursor ?? '' };
-    const body = await get(
-      `https://sentry.io/api/0/organizations/${org}/issues/?statsPeriod=1h&query=is:unresolved`,
-      token,
-    ) as { id: string; title?: string; shortId?: string; level?: string; count?: string;
-           firstSeen?: string; lastSeen?: string; permalink?: string; culprit?: string }[];
+
+    const url = new URL(`${this.getApiBase()}organizations/${encodeURIComponent(org)}/issues/`);
+    url.searchParams.set('query', 'is:unresolved');
+    // `date` sorts by last seen, which is what the cursor cut below compares.
+    url.searchParams.set('sort', 'date');
+    // The documented maximum, and also the default; sent so a change of
+    // default cannot quietly shrink a poll.
+    url.searchParams.set('limit', '100');
+    url.searchParams.set('statsPeriod', SENTRY_STATS_PERIOD);
+
+    const body = await get(url.toString(), token) as SentryIssue[];
+    const issues = Array.isArray(body) ? body : [];
 
     const since = cursor ? Number(cursor) : 0;
-    const events = body
+    const events = issues
       .filter((i) => (Date.parse(i.lastSeen ?? '') || 0) > since)
       .map<PolledEvent>((i) => ({
         type: 'issue.seen',
-        severity: i.level === 'error' || i.level === 'fatal' ? 'critical' : 'warning',
+        severity: SENTRY_SEVERITY[i.level ?? ''] ?? 'warning',
         occurredAt: Date.parse(i.lastSeen ?? '') || Date.now(),
         url: i.permalink ?? null,
         payload: {
           id: i.id, shortId: i.shortId, title: i.title, culprit: i.culprit,
-          count: Number(i.count ?? 0), firstSeen: Date.parse(i.firstSeen ?? '') || null,
+          level: i.level ?? null,
+          // `count` is a string in the schema, not a number.
+          count: Number(i.count ?? 0),
+          userCount: typeof i.userCount === 'number' ? i.userCount : null,
+          firstSeen: Date.parse(i.firstSeen ?? '') || null,
+          project: i.project?.slug ?? null,
         },
         dedupeKey: `${i.id}:${i.lastSeen}`,
       }));
+    // Paging is by the `Link` header's cursor, which is not followed: one poll
+    // takes up to 100 issues from the last hour, and an issue still happening
+    // comes back with a later `lastSeen` on the next poll anyway.
     return { events, cursor: String(Date.now()) };
   }
 }
@@ -287,4 +316,69 @@ export function utcDay(ms: number): string {
  */
 function startedAt(i: BetterStackIncident): number {
   return Date.parse(String(i.attributes?.started_at ?? '')) || Date.now();
+}
+
+// --- Sentry -----------------------------------------------------------------
+
+/**
+ * The schema gives the server as `https://{region}.sentry.io/api/0`, with `us`
+ * the default region and `de` the other. `sentry.io` without a region still
+ * answers and is the safe starting point; the organization's own
+ * `links.regionUrl` replaces it once the connector has been tested.
+ */
+export const SENTRY_API_DEFAULT = 'https://sentry.io/api/0/';
+
+/** How far back each poll looks. A number and one of s, m, h, d, w. */
+export const SENTRY_STATS_PERIOD = '1h';
+
+/**
+ * `level`, whose documented values are sample, debug, info, warning, error,
+ * fatal and unknown. Anything unrecognised falls back to a warning rather than
+ * paging someone.
+ */
+export const SENTRY_SEVERITY: Record<string, Severity | undefined> = {
+  fatal: 'critical',
+  error: 'critical',
+  warning: 'warning',
+  unknown: 'warning',
+  info: 'info',
+  debug: 'info',
+  sample: 'info',
+};
+
+export interface SentryIssue {
+  id: string;
+  shortId?: string;
+  title?: string;
+  culprit?: string;
+  permalink?: string;
+  level?: string;
+  status?: string;
+  substatus?: string | null;
+  /** A string in the schema, not a number. */
+  count?: string;
+  userCount?: number;
+  firstSeen?: string;
+  lastSeen?: string;
+  project?: { id?: string; slug?: string; name?: string };
+}
+
+/** An organization as `GET /organizations/` returns it. */
+export interface SentryOrganization {
+  id?: string;
+  slug?: string;
+  name?: string;
+  /** Scopes the token holds in this organization, e.g. `event:read`. */
+  access?: string[];
+  links?: { organizationUrl?: string; regionUrl?: string };
+}
+
+/** `links.regionUrl` is an origin; the API lives under `/api/0/` on it. */
+export function sentryApiBase(regionUrl: string | undefined | null): string | null {
+  if (!regionUrl) return null;
+  try {
+    return `${new URL(regionUrl).origin}/api/0/`;
+  } catch {
+    return null;
+  }
 }

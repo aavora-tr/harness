@@ -119,14 +119,16 @@ could not:
 4. **OAuth against real MCP servers.** Discovery, dynamic client registration
    and PKCE are implemented to the spec in
    `daemon/src/integrations/oauth.ts`, and never run against a live server.
-5. **Live calls to Better Stack and Meticulous.** Both endpoints are now read
-   from the vendors' own material rather than recalled (see below), and pinned
-   by contract tests against stubs. What no test here can prove is that the
-   services behave the way their own OpenAPI document and client package say.
-   That needs real tokens.
+5. **Live calls to Better Stack, Meticulous and Sentry.** All three endpoints
+   are now read from the vendors' own material rather than recalled (see
+   below), and pinned by contract tests against stubs. What no test here can
+   prove is that the services behave the way their own OpenAPI documents and
+   client packages say. That needs real tokens.
 6. **`gh pr create` against GitHub.** It is tested against a real bare git
-   remote and a recording `gh` that captures the exact argv, which proves the
-   arguments and that nothing merges, but not GitHub's own behaviour.
+   remote and a recording `gh` that captures the exact argv and environment,
+   which proves the arguments and that nothing merges, but not GitHub's own
+   behaviour. The flags themselves are checked against the installed gh's own
+   manual — see below.
 
 ## The Meticulous API
 
@@ -224,6 +226,103 @@ assumption rather than a citation.
 Also unfollowed: `pagination.next`. One poll takes at most 50 incidents,
 newest first. A longer backlog is picked up by later polls, and `dedupeKey`
 keeps an incident that is seen twice from being raised twice.
+
+## The Sentry API
+
+The endpoint and the field reads were right. The things around them were not.
+
+Read from Sentry's published OpenAPI description
+(`getsentry/sentry-api-schema`, `openapi-derefed.json`) in December 2026:
+
+| Thing | Value | Where it came from |
+| --- | --- | --- |
+| Server | `https://{region}.sentry.io/api/0`, regions `us` and `de` | `servers` |
+| List issues | `GET /organizations/{org}/issues/` | `paths`, `listOrganizationIssues` |
+| Auth | `Authorization: Bearer <token>` | `components.securitySchemes.auth_token`, http/bearer |
+| Scopes | `event:read`, `event:write` or `event:admin` | the operation's `security` |
+| Query | `query` (default `is:unresolved`), `sort` (`date` = last seen, the default), `limit` (default and **maximum 100**), `statsPeriod` (a number and one of s/m/h/d/w) | parameter schemas |
+| Paging | a `cursor` parameter fed by the `Link` header, not a body field | `cursor` parameter |
+| Issue fields | `id`, `shortId`, `title`, `culprit`, `permalink`, `level`, `count`, `userCount`, `firstSeen`, `lastSeen`, `project` | the 200 schema |
+| `count` | **a string**, not a number | the 200 schema |
+| `level` | `sample`, `debug`, `info`, `warning`, `error`, `fatal`, `unknown` | the 200 schema's enum |
+| Organizations | `GET /organizations/`, with `access` (the token's scopes) and `links.regionUrl` | the 200 schema |
+| Members | `GET /organizations/{org}/members/`, role field is **`orgRole`** | the 200 schema |
+
+Four things were wrong:
+
+1. **The region.** The poller hard-coded `https://sentry.io`, and ignored the
+   `host` field the connector already accepted. An organization in the EU is
+   not reachable on the US host. The connector test now reads the
+   organization's own `links.regionUrl`, stores it, and the poller uses it.
+2. **`/api/0/auth/`.** The connector test called it to name the account. It is
+   not in the public schema — it is what the web UI's session uses. There is no
+   documented whoami, so the token is now described by what it can reach: the
+   organization and the scopes in `access`.
+3. **`?query=me` on members, read as `role`.** Neither holds. The members query
+   supports prefixes like `user.id:`, `email:` and `role:`, and "an
+   unrecognised field returns no results"; the field is `orgRole`, not `role`.
+   Both are gone, and `readonly` now comes from whether `access` contains any
+   `:write` or `:admin` scope, which is a fact rather than a role mapping that
+   is not in the schema.
+4. **Severity from `level`.** `error` and `fatal` were critical and
+   *everything else* was a warning, so a `debug` issue paged like a warning.
+   All seven documented levels are now mapped, with an unknown one falling
+   back to a warning rather than to critical.
+
+Also made explicit rather than left to defaults: `sort=date`, `limit=100`, and
+the organization slug is URL-escaped instead of pasted into the path.
+
+`daemon/src/pollers/sentry.test.ts` pins all of it. Eight deliberate mutations
+each fail it: `count` left as a string, severity hard-coded, `info` demoted to
+a warning, an unescaped slug, a limit above the maximum, `sort=freq`, dedupe on
+the id alone, and the hard-coded host in place of the region base.
+
+**Not verified:** that sentry.io behaves as its own schema says, and the
+`Link`-header paging, which is not followed — one poll takes up to 100
+unresolved issues from the last hour, and an issue still happening returns with
+a later `lastSeen` next time.
+
+## The GitHub path
+
+GitHub is reached through the `gh` CLI, not its REST API, so the thing to check
+is the CLI's own manual rather than a schema. Checked against the installed
+`gh` 2.89.0 (`gh pr create --help`, `gh api --help`, `gh help environment`) and,
+for the two REST shapes behind it, GitHub's published OpenAPI description
+(`github/rest-api-description`, `api.github.com.json`):
+
+| Thing | Value | Where it came from |
+| --- | --- | --- |
+| Identity | `gh api user --jq .login`; `GET /user` is `users/get-authenticated` and `login` is required on the response | `gh api --help`; `api.github.com.json`, `private-user.required` |
+| Draft PR | `--draft`, `--title`, `--body`, `--head`, `--base` | `gh pr create --help`, FLAGS |
+| Output | "Upon success, the URL of the created pull request will be printed" | `gh pr create --help` |
+| Base default | `gh-merge-base` branch config, then the repository's default branch | `gh pr create --help` |
+| Base in REST | `base` is **required** by `POST /repos/{owner}/{repo}/pulls` | `api.github.com.json` |
+| No prompting | `GH_PROMPT_DISABLED` disables interactive prompting | `gh help environment` |
+
+The flags were all correct. Two things changed:
+
+1. **Prompting.** `gh` prompts when it lacks a title, a body, or a pushed
+   branch. The harness supplies all three, so in practice it did not prompt —
+   but "in practice" is a poor guarantee for a path that runs unattended at
+   three in the morning. `GH_PROMPT_DISABLED=1` and `NO_COLOR=1` are now set on
+   every `gh` call, so a prompt is a failure rather than a hang.
+2. **The base branch.** It was not passed, so the pull request targeted
+   whatever `gh` decided. REST requires a base, and a fix cut from a release
+   branch landing against `main` would be a wrong diff opened unattended. The
+   base is now read from `refs/remotes/origin/HEAD` and named explicitly, with
+   gh's own fallback left in place when that ref is not set.
+
+The connector test also reports the token's scopes when `gh auth status` prints
+them, which it does not for a fine-grained token or `GH_TOKEN`; that is
+best-effort and never fatal.
+
+`daemon/src/oncall/publish.test.ts` records the exact argv **and** the
+environment of every `gh` call against a real bare git remote. Four deliberate
+mutations each fail it: dropping the prompt-disabled environment, never passing
+`--base`, reading the base from `HEAD` instead of `origin/HEAD`, and dropping
+`--head`.
+
+**Not verified:** GitHub's own behaviour. Nothing here has a token.
 
 ## Things the walkthroughs found
 

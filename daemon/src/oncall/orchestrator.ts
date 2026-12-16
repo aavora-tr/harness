@@ -5,6 +5,7 @@ import type { PollerRunner } from '../pollers/runner.js';
 import type { PolledEvent } from '../pollers/base.js';
 import { triageSystemPrompt, fixSystemPrompt, extractJsonBlock } from './prompts.js';
 import { commitAll, diffSummary } from '../sessions/worktree.js';
+import { GH_ENV } from '../integrations/providers.js';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
@@ -281,13 +282,24 @@ export class OncallOrchestrator {
     } catch (e) {
       return { ok: false, url: null, detail: `push failed: ${(e as Error).message}` };
     }
+    // `--draft`, `--title`, `--body` and `--head` are all documented flags of
+    // `gh pr create`, which prints the pull request's URL on success. Supplying
+    // the title, body and head is what keeps it from prompting; GH_PROMPT_DISABLED
+    // is the belt to that braces, because on-call runs unattended.
+    const args = [
+      'pr', 'create', '--draft',
+      '--title', `Fix for incident ${incidentId}`,
+      '--body', `Automated triage fix for incident ${incidentId}.\n\nOpened by Harness in on-call mode. Review before merging.`,
+      '--head', branch,
+    ];
+    // The REST API requires a base branch; gh fills it from the `gh-merge-base`
+    // branch config and then the repository's default branch. Naming it makes
+    // the target of an unattended pull request something this code decided
+    // rather than something it inherited.
+    const base = await defaultBranch(worktree);
+    if (base) args.push('--base', base);
     try {
-      const { stdout } = await exec('gh', [
-        'pr', 'create', '--draft',
-        '--title', `Fix for incident ${incidentId}`,
-        '--body', `Automated triage fix for incident ${incidentId}.\n\nOpened by Harness in on-call mode. Review before merging.`,
-        '--head', branch,
-      ], { cwd: worktree });
+      const { stdout } = await exec('gh', args, { cwd: worktree, env: { ...process.env, ...GH_ENV } });
       const url = stdout.trim().split('\n').pop() ?? null;
       return { ok: true, url, detail: `draft pull request opened: ${url}` };
     } catch (e) {
@@ -316,5 +328,24 @@ export class OncallOrchestrator {
       demo: true,
     });
     return incidentId;
+  }
+}
+
+/**
+ * The repository's default branch, read from `refs/remotes/origin/HEAD`, which
+ * `git clone` sets and `git remote set-head` repairs. Null when it is not set,
+ * in which case `gh pr create` falls back to its own default.
+ */
+export async function defaultBranch(worktree: string): Promise<string | null> {
+  try {
+    const { stdout } = await exec(
+      'git', ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'], { cwd: worktree },
+    );
+    // "origin/main" -> "main"
+    const ref = stdout.trim();
+    const slash = ref.indexOf('/');
+    return slash === -1 ? (ref || null) : (ref.slice(slash + 1) || null);
+  } catch {
+    return null;
   }
 }
