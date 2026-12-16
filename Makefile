@@ -32,7 +32,7 @@ dev: build ## Run the daemon and print the URL to open
 	./scripts/dev.sh
 
 .PHONY: test
-test: ## Unit tests for every package
+test: build ## Unit tests for every package
 	$(PNPM) -r test
 
 .PHONY: e2e
@@ -41,6 +41,8 @@ e2e: build ## Drive the real app in a real browser, end to end
 
 .PHONY: check
 check: test e2e ## Everything: unit tests, browser walkthroughs, secret leak check
+	@echo
+	@echo "all checks passed"
 
 .PHONY: schema
 schema: ## Emit the protocol JSON Schema
