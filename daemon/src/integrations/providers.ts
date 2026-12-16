@@ -5,7 +5,10 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { IntegrationId } from '@harness/protocol';
 import { connectorById, demoTools, type RawTool } from './registry.js';
-import { METICULOUS_API, meticulousGet } from '../pollers/real.js';
+import {
+  METICULOUS_API, meticulousGet,
+  BETTERSTACK_API, type BetterStackIncidentsResponse,
+} from '../pollers/real.js';
 import { demoIncidents, demoSentryIssues, demoMeticulousRuns } from './mock/fixtures.js';
 
 const exec = promisify(execFile);
@@ -99,13 +102,49 @@ export const sentryProvider: ConnectorProvider = {
 export const betterstackProvider: ConnectorProvider = {
   async test(ctx) {
     if (!ctx.secret) throw new Error('no Better Stack token stored');
-    const incidents = await getJson(
-      'https://uptime.betterstack.com/api/v2/incidents?per_page=1', ctx.secret,
-    ) as { data?: unknown[] };
+    // One incident is enough to prove the token reaches the Incidents API and
+    // to learn which team it is scoped to. See daemon/src/pollers/real.ts for
+    // where the host, the version and the response shape come from.
+    const url = new URL(`${BETTERSTACK_API}incidents`);
+    url.searchParams.set('per_page', '1');
+    let body: BetterStackIncidentsResponse;
+    try {
+      body = await getJson(url.toString(), ctx.secret) as BetterStackIncidentsResponse;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (message.startsWith('401')) throw new Error('Better Stack rejected the token (401)');
+      if (message.startsWith('403')) {
+        throw new Error(
+          'the token cannot read incidents (403) — it may be scoped to another '
+          + 'application, or the role may be below Responder',
+        );
+      }
+      throw err;
+    }
+    const first = body.data?.[0]?.attributes ?? {};
+    const team = typeof first.team_name === 'string' ? first.team_name : null;
+    const teamId = typeof first.team_id === 'string' ? first.team_id : null;
+    const total = body.pagination?.total_count;
+    const limitations: string[] = [
+      // Nothing here writes, but the API itself can: acknowledge, resolve,
+      // escalate and reopen all live under the same token.
+      'read-only use only; the harness never acknowledges, resolves or escalates',
+    ];
+    if (!teamId) {
+      limitations.push(
+        'no incident was visible, so the team could not be determined; a global '
+        + 'token will poll across every team it can reach',
+      );
+    }
     return {
-      account: 'Better Stack API token', org: null, role: null,
-      readonly: true, limitations: [],
-      detail: `token works; ${incidents.data?.length ?? 0} incident(s) in the first page`,
+      account: 'Better Stack Incidents API token',
+      org: teamId,
+      role: null,
+      readonly: true,
+      limitations,
+      detail: team
+        ? `token works for team ${team}${total === undefined ? '' : `; ${total} incident(s)`}`
+        : `token works${total === undefined ? '' : `; ${total} incident(s)`}`,
     };
   },
   async listTools() { return demoTools('betterstack'); },

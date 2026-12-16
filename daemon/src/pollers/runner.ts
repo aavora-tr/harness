@@ -40,7 +40,11 @@ export class PollerRunner {
 
     switch (id) {
       case 'betterstack':
-        return demo ? this.demoBetterStack : new BetterStackPoller(token);
+        // The integration row's `org` holds the team id (`t123`) that the
+        // token test saw, so a global token polls one team rather than all.
+        return demo
+          ? this.demoBetterStack
+          : new BetterStackPoller(token, async () => row?.org ?? null);
       case 'sentry':
         return demo ? new DemoSentryPoller() : new SentryPoller(token, () => row?.org ?? null);
       case 'meticulous':

@@ -119,11 +119,11 @@ could not:
 4. **OAuth against real MCP servers.** Discovery, dynamic client registration
    and PKCE are implemented to the spec in
    `daemon/src/integrations/oauth.ts`, and never run against a live server.
-5. **The Better Stack REST endpoint.** Sentry's and GitHub's were checked
-   against their public documentation; Better Stack's was not, and is
-   unconfirmed until someone runs it with a real token.
-
-   Meticulous's **was** a guess and is no longer one: see below.
+5. **Live calls to Better Stack and Meticulous.** Both endpoints are now read
+   from the vendors' own material rather than recalled (see below), and pinned
+   by contract tests against stubs. What no test here can prove is that the
+   services behave the way their own OpenAPI document and client package say.
+   That needs real tokens.
 6. **`gh pr create` against GitHub.** It is tested against a real bare git
    remote and a recording `gh` that captures the exact argv, which proves the
    arguments and that nothing merges, but not GitHub's own behaviour.
@@ -168,6 +168,62 @@ so in the connector card.
 Worth knowing for later: the package also reveals an MCP endpoint at
 `https://app.meticulous.ai/api/mcp`. Harness already speaks MCP, so that is
 probably a better integration than polling, and is not built.
+
+## The Better Stack API
+
+This was also wrong in the first delivery: `GET
+https://uptime.betterstack.com/api/v2/incidents`, with the monitor read from
+an `attributes.monitor_id` that does not exist, `from` sent as an ISO
+datetime, every incident filed as `critical`, and the event's link pointing at
+the monitored website rather than the incident.
+
+It is now read from the vendor's published OpenAPI document and the reference
+page for the endpoint, both fetched in December 2026:
+
+| Thing | Value | Where it came from |
+| --- | --- | --- |
+| Host | `https://uptime.betterstack.com` (with `https://incidents.betterstack.com` an alias serving the same API) | `incidents.json`, `servers` |
+| List incidents | `GET /api/v8/incidents` — **v8, not v2** | `incidents.json`, `paths`; `list-all-incidents.md` |
+| Auth | `Authorization: Bearer <token>`, a team-scoped **Incidents** token | `list-all-incidents.md`, `[[header]]`; `docs/api.md` |
+| Team | `team_id=t123`, only needed for a global token | `incidents.json`, `team_id` parameter |
+| Date filter | `from` / `to` take a whole UTC day (`2024-12-24`, `now`, `now-7d`). An ISO datetime is a **422** | `incidents.json`, `from` description; the 422 example |
+| Paging | `per_page` default 10, **maximum 50**; `page` from 1; `pagination.{first,last,prev,next,total_count}` | `incidents.json`, parameter schemas and the 200 schema |
+| Sort | `started_at`, `resolved_at`, `created_at`, `-` for descending; default `-started_at` | `incidents.json`, `sort` description |
+| Response | JSON:API — `data[].{id,type,attributes,relationships}` | `incidents.json`, 200 schema |
+| Monitor | `relationships.monitor.data.id`, nullable. There is **no `monitor_id` attribute** — that name is a query parameter only | `incidents.json`, attribute list vs. `relationships` |
+| Status | `Started`, `Acknowledged`, `Resolved`, `Validating`, `Unconfirmed` | `incidents.json`, `status` enum with `x-enum-descriptions` |
+| Links | `attributes.url` is the monitored address (nullable); `attributes.web_url` is the incident's own page | `incidents.json`, 200 example |
+| Errors | 401 bad token, 403 wrong application or a role below Responder, 422 unreadable filter | `list-all-incidents.md`, `[[response]]` |
+
+Two details are worth noticing. The version is the one nearly every secondary
+source gets wrong: `v2` is widely repeated and is not an endpoint this API
+has. And `from` looks like it should take an instant but does not, so the
+poller narrows the request to a UTC day and then makes the exact cut against
+its millisecond cursor itself.
+
+Severity is now derived from `status` rather than hard-coded: `Started` is
+critical, `Acknowledged` and `Validating` are warnings, `Resolved` and
+`Unconfirmed` are informational, and an unrecognised status falls back to a
+warning rather than paging someone.
+
+`daemon/src/pollers/betterstack.test.ts` pins the host, the version, the
+parameters, the header, the client-side date cut and the response handling
+against a stub that answers in the documented shape. Seven deliberate
+mutations each fail it: the old `v2` path, the alias host, reading
+`monitor_id` from attributes, an ISO datetime in `from`, a hard-coded
+`critical`, the monitored URL in place of the incident page, and a `per_page`
+above the maximum.
+
+**Not verified:** rate-limit behaviour. The published document carries no 429
+for this endpoint and documents no `Retry-After` anywhere in the Incidents
+API, and both rate-limit doc pages 404. `getWithAuth` still treats a 429 as a
+`RateLimited` with the header's delay, falling back to 60s — which is the
+right shape if a limit exists and harmless if it does not, but it is an
+assumption rather than a citation.
+
+Also unfollowed: `pagination.next`. One poll takes at most 50 incidents,
+newest first. A longer backlog is picked up by later polls, and `dedupeKey`
+keeps an incident that is seen twice from being raised twice.
 
 ## Things the walkthroughs found
 

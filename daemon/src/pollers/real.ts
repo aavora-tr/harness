@@ -1,4 +1,4 @@
-import type { EventSource } from '@harness/protocol';
+import type { EventSource, Severity } from '@harness/protocol';
 import { RateLimited, parseRetryAfter, type Poller, type PollResult, type PolledEvent } from './base.js';
 
 async function get(url: string, token: string): Promise<unknown> {
@@ -21,41 +21,67 @@ async function getWithAuth(url: string, authorization: string): Promise<unknown>
   return await res.json();
 }
 
-/** Better Stack incidents since the cursor timestamp. */
+/**
+ * Better Stack incidents since the cursor timestamp.
+ *
+ * Checked against the vendor's published OpenAPI document
+ * (https://betterstack.com/openapi/latest/incidents.json) and
+ * https://betterstack.com/docs/uptime/api/list-all-incidents.md, both read in
+ * December 2026. docs/decisions.md carries the field-by-field citations.
+ */
 export class BetterStackPoller implements Poller {
   readonly source: EventSource = 'betterstack';
   readonly demo = false;
-  constructor(private readonly getToken: () => Promise<string | null>) {}
+  constructor(
+    private readonly getToken: () => Promise<string | null>,
+    /** A team id such as `t123`. Only a global token needs it; a team token is already scoped. */
+    private readonly getTeam: () => Promise<string | null> = async () => null,
+  ) {}
 
   async poll(cursor: string | null): Promise<PollResult> {
     const token = await this.getToken();
     if (!token) return { events: [], cursor: cursor ?? '' };
-    const since = cursor ? new Date(Number(cursor)).toISOString() : undefined;
-    const url = new URL('https://uptime.betterstack.com/api/v2/incidents');
+    const since = cursor ? Number(cursor) : 0;
+    const url = new URL(`${BETTERSTACK_API}incidents`);
+    // 50 is the maximum this endpoint accepts; the default is 10.
     url.searchParams.set('per_page', '50');
-    if (since) url.searchParams.set('from', since);
+    url.searchParams.set('sort', '-started_at');
+    // `from` is a whole UTC day, not an instant — an ISO datetime is a 422.
+    // It narrows the request; the exact cut against the cursor is made below.
+    if (since) url.searchParams.set('from', utcDay(since));
+    const team = await this.getTeam();
+    if (team) url.searchParams.set('team_id', team);
 
-    const body = await get(url.toString(), token) as {
-      data?: { id: string; attributes?: Record<string, unknown> }[];
-    };
-    const events = (body.data ?? []).map<PolledEvent>((i) => {
-      const a = i.attributes ?? {};
-      const started = Date.parse(String(a.started_at ?? '')) || Date.now();
-      return {
-        type: 'incident.created',
-        severity: 'critical',
-        occurredAt: started,
-        url: typeof a.url === 'string' ? a.url : null,
-        payload: {
-          id: i.id,
-          monitorId: String(a.monitor_id ?? ''),
-          monitorName: String(a.name ?? 'unknown monitor'),
-          cause: String(a.cause ?? ''),
-          startedAt: started,
-        },
-        dedupeKey: i.id,
-      };
-    });
+    const body = await get(url.toString(), token) as BetterStackIncidentsResponse;
+    const events = (body?.data ?? [])
+      .filter((i) => startedAt(i) > since)
+      .map<PolledEvent>((i) => {
+        const a = i.attributes ?? {};
+        const started = startedAt(i);
+        return {
+          type: 'incident.created',
+          severity: BETTERSTACK_SEVERITY[a.status ?? ''] ?? 'warning',
+          occurredAt: started,
+          // The incident's own page, not the address that was being monitored.
+          url: typeof a.web_url === 'string' ? a.web_url : null,
+          payload: {
+            id: i.id,
+            // There is no `monitor_id` attribute: `monitor_id` is only a query
+            // parameter. The monitor arrives as a JSON:API relationship, and is
+            // absent when a heartbeat or an integration raised the incident.
+            monitorId: i.relationships?.monitor?.data?.id ?? '',
+            monitorName: String(a.name ?? 'unknown monitor'),
+            cause: String(a.cause ?? ''),
+            status: String(a.status ?? ''),
+            startedAt: started,
+            monitoredUrl: typeof a.url === 'string' ? a.url : null,
+          },
+          dedupeKey: i.id,
+        };
+      });
+    // One page of at most 50, newest first; `pagination.next` is not followed.
+    // A longer backlog is picked up by later polls, and dedupeKey keeps an
+    // incident that is seen twice from being raised twice.
     return { events, cursor: String(Date.now()) };
   }
 }
@@ -198,4 +224,67 @@ export function testRunUrl(projectSlug: string | null, testRunId: string): strin
   if (!org || !project) return null;
   return `https://app.meticulous.ai/organizations/${encodeURIComponent(org)}`
     + `/projects/${encodeURIComponent(project)}/test-runs/${encodeURIComponent(testRunId)}`;
+}
+
+// --- Better Stack -----------------------------------------------------------
+
+/**
+ * The Incidents API. The OpenAPI document names `uptime.betterstack.com` as the
+ * server and `incidents.betterstack.com` as an alias serving the same API; the
+ * reference page uses the alias. The list endpoint is v8, not v2.
+ */
+export const BETTERSTACK_API = 'https://uptime.betterstack.com/api/v8/';
+
+/**
+ * `attributes.status`, one of Started, Acknowledged, Resolved, Validating or
+ * Unconfirmed. Listing only ever returns confirmed incidents, so Unconfirmed is
+ * here for completeness.
+ */
+export const BETTERSTACK_SEVERITY: Record<string, Severity | undefined> = {
+  Started: 'critical',
+  Acknowledged: 'warning',
+  Validating: 'warning',
+  Resolved: 'info',
+  Unconfirmed: 'info',
+};
+
+export interface BetterStackIncident {
+  id: string;
+  type?: string;
+  attributes?: {
+    name?: string;
+    cause?: string;
+    status?: string;
+    /** The address that was being monitored; null when no monitor raised it. */
+    url?: string | null;
+    /** The incident's page in Better Stack. */
+    web_url?: string | null;
+    /** Null while the incident is still Unconfirmed. */
+    started_at?: string | null;
+    [key: string]: unknown;
+  };
+  relationships?: {
+    monitor?: { data?: { id: string; type: string } | null };
+    heartbeat?: { data?: { id: string; type: string } | null };
+  };
+}
+
+export interface BetterStackIncidentsResponse {
+  data?: BetterStackIncident[];
+  pagination?: { first?: string; last?: string; prev?: string | null; next?: string | null; total_count?: number };
+}
+
+/** `from` and `to` take a whole UTC day. An ISO datetime is rejected with 422. */
+export function utcDay(ms: number): string {
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+/**
+ * `started_at` is null while an incident is still being confirmed. Listing is
+ * documented to return only confirmed incidents, so this should not happen;
+ * if it does, the incident is treated as having started now rather than being
+ * dropped by the cursor cut.
+ */
+function startedAt(i: BetterStackIncident): number {
+  return Date.parse(String(i.attributes?.started_at ?? '')) || Date.now();
 }
